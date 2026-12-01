@@ -6,6 +6,9 @@ import {
 } from './high-accuracy.js';
 import {
   quickScalpLevels,
+  quickScalpNetAtReference,
+  quickScalpRecoveryLevels,
+  quickScalpTimeExitDecision,
   quickScalpEconomicsGuard
 } from './quick-scalp.js';
 import {
@@ -56,7 +59,7 @@ export function paperConfig() {
     leverage:
       intEnv('PAPER_LEVERAGE', 2, 1, 50),
 
-    // V1.11.1 FAST ENTRY
+    // V1.12.0 PROFIT RECOVERY — FAST ENTRY preservado
     activeBalancedEnabled:
       String(process.env.PAPER_FAST_ENTRY_ENABLED ?? process.env.PAPER_ACTIVE_BALANCED_ENABLED ?? 'true')
         .toLowerCase() !== 'false',
@@ -122,7 +125,7 @@ export function paperConfig() {
     activeTrendBreakoutMaxDistanceAtr:
       Math.max(1.55, numEnv('PAPER_ACTIVE_TREND_BREAKOUT_MAX_DISTANCE_ATR', 1.55, 0.2, 3)),
 
-    // V1.11.1 FAST ENTRY
+    // V1.12.0 PROFIT RECOVERY — FAST ENTRY preservado
     quickScalpEnabled:
       String(process.env.PAPER_QUICK_SCALP_ENABLED || 'true')
         .toLowerCase() !== 'false',
@@ -157,6 +160,26 @@ export function paperConfig() {
 
     quickScalpMaxMinutes:
       Math.max(90, numEnv('PAPER_QUICK_SCALP_MAX_MINUTES', 90, 5, 240)),
+
+    // V1.12.0 PROFIT RECOVERY: parcial em 1R e alvo final mínimo em 1.5R.
+    quickScalpPartialEnabled:
+      String(process.env.PAPER_QUICK_SCALP_PARTIAL_ENABLED || 'true')
+        .toLowerCase() !== 'false',
+
+    quickScalpPartialAtR:
+      numEnv('PAPER_QUICK_SCALP_PARTIAL_AT_R', 1.00, 0.50, 3.00),
+
+    quickScalpPartialClosePct:
+      numEnv('PAPER_QUICK_SCALP_PARTIAL_CLOSE_PCT', 50, 10, 90),
+
+    quickScalpFinalTargetR:
+      numEnv('PAPER_QUICK_SCALP_FINAL_TARGET_R', 1.50, 1.10, 5.00),
+
+    quickScalpTimeExitMaxProgressR:
+      numEnv('PAPER_QUICK_SCALP_TIME_EXIT_MAX_PROGRESS_R', 0.25, 0, 1.50),
+
+    quickScalpTimeExitDeteriorationCount:
+      intEnv('PAPER_QUICK_SCALP_TIME_EXIT_DETERIORATION_COUNT', 2, 2, 3),
 
     // Permite até 2 posições simultâneas por padrão.
     quickScalpMaxOpen:
@@ -357,7 +380,7 @@ export function paperConfig() {
       intEnv('PAPER_SCALP_STALE_CONSECUTIVE_CHECKS', 2, 1, 6),
 
     lossBrakeEnabled:
-      String(process.env.PAPER_LOSS_BRAKE_ENABLED || 'true')
+      String(process.env.PAPER_LOSS_BRAKE_ENABLED || 'false')
         .toLowerCase() !== 'false',
 
     lossBrakeConsecutive:
@@ -374,7 +397,7 @@ export function paperConfig() {
 
     // V1.7.6 PERFORMANCE GUARD
     performanceGuardEnabled:
-      String(process.env.PAPER_PERFORMANCE_GUARD_ENABLED || 'true')
+      String(process.env.PAPER_PERFORMANCE_GUARD_ENABLED || 'false')
         .toLowerCase() !== 'false',
 
     performanceLookback:
@@ -425,7 +448,7 @@ export function paperConfig() {
     // Um lado degradado não volta direto ao filtro normal após a pausa.
     // Ele entra em PROBATION até a janela recente recuperar PF + win rate.
     sideProbationEnabled:
-      String(process.env.PAPER_SIDE_PROBATION_ENABLED || 'true')
+      String(process.env.PAPER_SIDE_PROBATION_ENABLED || 'false')
         .toLowerCase() !== 'false',
 
     sideRecoveryMinProfitFactor:
@@ -454,7 +477,7 @@ export function paperConfig() {
 
     // V1.8.0 SETUP HEALTH
     setupProbationEnabled:
-      String(process.env.PAPER_SETUP_PROBATION_ENABLED || 'true')
+      String(process.env.PAPER_SETUP_PROBATION_ENABLED || 'false')
         .toLowerCase() !== 'false',
 
     setupRecoveryMinProfitFactor:
@@ -3329,7 +3352,7 @@ export function maybeOpenPaperPosition(signal) {
         useQuickScalp,
       quickScalpMode:
         useQuickScalp
-          ? 'ELITE_QUICK_V1_9_3'
+          ? 'ELITE_QUICK_V1_12_0'
           : null,
       quickScalpEliteQualified:
         Boolean(
@@ -3487,20 +3510,93 @@ export function maybeOpenPaperPosition(signal) {
         };
       }
 
+      const recoveryLevels = quickScalpRecoveryLevels({
+        side: position.side,
+        entryFill: position.entryFill,
+        stopReference: quick.stopReference,
+        existingTargetReference: quick.targetReference,
+        partialAtR: cfg.quickScalpPartialAtR,
+        finalTargetR: cfg.quickScalpFinalTargetR
+      });
+      if (!recoveryLevels) {
+        state.balance += position.entryFee;
+        state.totalFees -= position.entryFee;
+        state.totalNetPnl += position.entryFee;
+        state.day.realizedPnl += position.entryFee;
+        return { opened: false, reason: 'QUICK SCALP: níveis de recuperação inválidos' };
+      }
+
+      const quickRiskDistance = recoveryLevels.riskDistance;
+      const partialReference = recoveryLevels.partialReference;
+      const finalTargetDistance = quickRiskDistance * recoveryLevels.finalTargetR;
+      const finalTargetReference = recoveryLevels.finalTargetReference;
+
+      const finalTargetEconomics =
+        quickScalpNetAtReference({
+          side: position.side,
+          entryFill: position.entryFill,
+          qty: position.initialQty,
+          entryFee: position.entryFee,
+          exitReference: finalTargetReference,
+          feeRate: cfg.feeRate,
+          slippageBps: cfg.slippageBps
+        });
+
+      position.quickScalpStopInitial =
+        quick.stopReference;
+
+      position.quickScalpPartialReference =
+        partialReference;
+
+      position.quickScalpPartialAtR =
+        recoveryLevels.partialAtR;
+
+      position.quickScalpPartialClosePct =
+        cfg.quickScalpPartialClosePct;
+
+      position.quickScalpPartialTaken =
+        false;
+
+      position.quickScalpFinalTargetR =
+        recoveryLevels.finalTargetR;
+
+      position.quickScalpTimeExitCheckpointNotified =
+        false;
+
+      position.quickScalpBaseTargetNetPct =
+        cfg.quickScalpTargetNetPct;
+
+      position.quickScalpBaseStopNetPct =
+        cfg.quickScalpStopNetPct;
+
       position.quickScalpTargetReference =
-        quick.targetReference;
+        finalTargetReference;
 
       position.quickScalpStopReference =
         quick.stopReference;
 
       position.quickScalpTargetNetUsdc =
-        quick.targetNetUsdc;
+        Number(finalTargetEconomics?.net ?? quick.targetNetUsdc);
 
       position.quickScalpStopNetUsdc =
         quick.stopNetUsdc;
 
+      position.quickScalpTargetNetPct =
+        position.initialNotional > 0
+          ? position.quickScalpTargetNetUsdc / position.initialNotional * 100
+          : cfg.quickScalpTargetNetPct;
+
+      position.quickScalpRewardRisk =
+        Math.abs(position.quickScalpTargetNetUsdc / Math.max(1e-12, quick.stopNetUsdc));
+
+      position.quickScalpBreakEvenPct =
+        Math.abs(quick.stopNetUsdc) /
+        Math.max(1e-12, Math.abs(quick.stopNetUsdc) + Math.max(0, position.quickScalpTargetNetUsdc)) * 100;
+
       position.quickScalpTargetRoiMarginPct =
-        quick.targetRoiMarginPct;
+        position.initialMargin > 0
+          ? position.quickScalpTargetNetUsdc / position.initialMargin * 100
+          : quick.targetRoiMarginPct;
 
       position.quickScalpStopRoiMarginPct =
         quick.stopRoiMarginPct;
@@ -4232,10 +4328,15 @@ function adaptiveStaleAssessment(
     targetTouched = false
   } = {}
 ) {
+  const staleInitialStop =
+    position.quickScalpEnabled && Number(position.quickScalpStopInitial) > 0
+      ? Number(position.quickScalpStopInitial)
+      : Number(position.stopInitial);
+
   const initialRiskDistance =
     Math.abs(
       Number(position.entryFill) -
-      Number(position.stopInitial)
+      staleInitialStop
     );
 
   const directionalMove =
@@ -4262,55 +4363,43 @@ function adaptiveStaleAssessment(
       )
     );
 
-  const currentVolumeRatio =
-    Number(
-      snap?.t5?.volumeRatio ||
-      0
-    );
+  const rawVolumeRatio = snap?.t5?.volumeRatio;
+  const currentVolumeRatio = Number(rawVolumeRatio);
+  const hasVolume = rawVolumeRatio != null && Number.isFinite(currentVolumeRatio);
 
-  const currentMacd =
-    Number(
-      snap?.t5?.macdHist ||
-      0
-    );
+  const rawMacd = snap?.t5?.macdHist;
+  const currentMacd = Number(rawMacd);
+  const hasMacd = rawMacd != null && Number.isFinite(currentMacd);
+
+  const hasOi =
+    Boolean(snap?.oiContext?.regime) ||
+    (snap?.oiPct != null && Number.isFinite(Number(snap.oiPct)));
 
   const volumeBad =
-    currentVolumeRatio <
-    cfg.scalpStaleMinVolumeRatio;
+    hasVolume && currentVolumeRatio < cfg.scalpStaleMinVolumeRatio;
 
   const oiBad =
-    oiDeterioratedForSide(
-      position.side,
-      snap
-    );
+    hasOi && oiDeterioratedForSide(position.side, snap);
 
   const macdBad =
-    position.side === 'LONG'
-      ? !(currentMacd > 0)
-      : !(currentMacd < 0);
+    hasMacd &&
+    (position.side === 'LONG' ? !(currentMacd > 0) : !(currentMacd < 0));
 
   const deteriorationCount =
-    [
-      volumeBad,
-      oiBad,
-      macdBad
-    ].filter(Boolean).length;
+    [volumeBad, oiBad, macdBad].filter(Boolean).length;
 
-  const structure15 =
-    tfStructureSide(
-      snap?.t15
-    );
-
-  const structure1h =
-    tfStructureSide(
-      snap?.t1h
-    );
+  const structure15 = tfStructureSide(snap?.t15);
+  const structure1h = tfStructureSide(snap?.t1h);
+  const structureKnown =
+    structure15 !== 'MIXED' && structure1h !== 'MIXED';
 
   const structureAligned =
-    structure15 ===
-      position.side &&
-    structure1h ===
-      position.side;
+    structureKnown &&
+    structure15 === position.side &&
+    structure1h === position.side;
+
+  const structureDeteriorated =
+    structureKnown && !structureAligned;
 
   const tradePositive =
     progressR > 0;
@@ -4332,7 +4421,7 @@ function adaptiveStaleAssessment(
     !tradePositive &&
     deteriorationCount >=
       cfg.scalpStaleDeteriorationCount &&
-    !structureAligned &&
+    structureDeteriorated &&
     !protectedByPriceEvent;
 
   const hardStale =
@@ -4356,6 +4445,8 @@ function adaptiveStaleAssessment(
     structure15,
     structure1h,
     structureAligned,
+    structureKnown,
+    structureDeteriorated,
     protectedByPriceEvent,
     currentVolumeRatio
   };
@@ -4580,6 +4671,45 @@ function adaptiveHoldCheckpointMessage(
 }
 
 
+function estimatePositionNetAtReference(position, reference) {
+  const cfg = paperConfig();
+  const mark = Number(reference);
+  const entry = Number(position?.entryFill || 0);
+  const qty = Math.max(0, Number(position?.remainingQty || 0));
+
+  if (!Number.isFinite(mark) || mark <= 0 || entry <= 0 || qty <= 0) {
+    return Number(position?.realizedGrossPnl || 0) -
+      Number(position?.entryFee || 0) - Number(position?.exitFees || 0);
+  }
+
+  const exitFill = adverseFill(mark, position.side, false);
+  const remainingGross =
+    directionSign(position.side) * (exitFill - entry) * qty;
+  const estimatedExitFee = exitFill * qty * cfg.feeRate;
+  const totalGross = Number(position.realizedGrossPnl || 0) + remainingGross;
+  const totalFees =
+    Number(position.entryFee || 0) +
+    Number(position.exitFees || 0) +
+    estimatedExitFee;
+
+  return totalGross - totalFees;
+}
+
+function quickScalpPartialTouched(position, high, low) {
+  const x = Number(position?.quickScalpPartialReference);
+  if (!Number.isFinite(x) || x <= 0) return false;
+  return position.side === 'LONG' ? high >= x : low <= x;
+}
+
+function quickScalpLevelFirst(position, fastTf, targetReference) {
+  const target = Number(targetReference);
+  const stop = Number(position.quickScalpStopReference);
+  const close = Number(fastTf?.close ?? fastTf?.price);
+  if (!Number.isFinite(target) || !Number.isFinite(stop) || !Number.isFinite(close)) return false;
+  const mid = (target + stop) / 2;
+  return position.side === 'LONG' ? close >= mid : close <= mid;
+}
+
 function quickScalpTargetTouched(position, high, low) {
   const x = Number(position.quickScalpTargetReference);
   if (!Number.isFinite(x) || x <= 0) return false;
@@ -4655,16 +4785,29 @@ function updateOnePosition(position, snap) {
     position.lastMark = mark;
   }
 
-  // V1.7.3 MFE/MAE:
-  // mede a melhor e a pior excursão intratrade em múltiplos de R.
-  // Isso permite separar entrada ruim de gestão ruim.
+  // V1.12.0: reconstrói o STOP inicial NET para posições antigas, mesmo se o
+  // stop atual já tiver sido movido pelo profit-lock da versão anterior.
   if (
     position.quickScalpEnabled &&
-    !Number.isFinite(Number(position.quickScalpStopInitial)) &&
-    Number.isFinite(Number(position.quickScalpStopReference)) &&
-    Number(position.quickScalpStopReference) > 0
+    !(Number(position.quickScalpStopInitial) > 0)
   ) {
-    position.quickScalpStopInitial = Number(position.quickScalpStopReference);
+    const originalQuickLevels = quickScalpLevels({
+      side: position.side,
+      entryFill: position.entryFill,
+      qty: position.initialQty,
+      entryFee: position.entryFee,
+      initialNotional: position.initialNotional,
+      initialMargin: position.initialMargin,
+      targetNetPct: Number(position.quickScalpBaseTargetNetPct ?? position.quickScalpTargetNetPct ?? cfg.quickScalpTargetNetPct),
+      stopNetPct: Number(position.quickScalpBaseStopNetPct ?? position.quickScalpStopNetPct ?? cfg.quickScalpStopNetPct),
+      feeRate: cfg.feeRate,
+      slippageBps: cfg.slippageBps
+    });
+    position.quickScalpStopInitial = Number(
+      originalQuickLevels?.stopReference ||
+      position.quickScalpStopReference ||
+      position.stopInitial
+    );
   }
 
   const referenceInitialStop =
@@ -4788,172 +4931,229 @@ function updateOnePosition(position, snap) {
     }
   }
 
-  // V2.4 QUICK SCALP ISOLADO + PROFIT LOCK SOMENTE PARA O PRÓXIMO CANDLE:
-  // 1) Avalia alvo e stop usando os níveis JÁ ATIVOS antes deste candle (evita auto-stop
-  //    no mesmo candle de impulso em que o MFE cruza +0.70R ou +0.85R).
-  // 2) Só atualiza Break-Even (+0.70R) e Profit Lock 50% (+0.85R) APÓS o candle fechar,
-  //    valendo a partir do próximo candle e sem disparar updates repetidos na BloFin.
-  // 3) Encerra o fluxo com `return events` para o Quick nunca vazar para o TP1 (50%) do HA.
+  // V1.12.0 PROFIT RECOVERY — QUICK com parcial em 1R e alvo final >= 1.5R.
+  // Os níveis novos passam a valer somente depois do candle fechado que confirmou o evento.
   const currentMfeR = Number(position.mfeR || 0);
 
   if (position.quickScalpEnabled) {
+    const entry = Number(position.entryFill || 0);
+
+    // Migração segura de posições abertas criadas por versões anteriores.
+    if (!(Number(position.quickScalpStopInitial) > 0)) {
+      const rebuilt = quickScalpLevels({
+        side: position.side,
+        entryFill: position.entryFill,
+        qty: position.initialQty,
+        entryFee: position.entryFee,
+        initialNotional: position.initialNotional,
+        initialMargin: position.initialMargin,
+        targetNetPct: Number(position.quickScalpBaseTargetNetPct ?? position.quickScalpTargetNetPct ?? cfg.quickScalpTargetNetPct),
+        stopNetPct: Number(position.quickScalpBaseStopNetPct ?? position.quickScalpStopNetPct ?? cfg.quickScalpStopNetPct),
+        feeRate: cfg.feeRate,
+        slippageBps: cfg.slippageBps
+      });
+      position.quickScalpStopInitial = Number(rebuilt?.stopReference || position.quickScalpStopReference || position.stopCurrent);
+    }
+
+    const initialRiskDistance = Math.abs(entry - Number(position.quickScalpStopInitial || 0));
+
+    const recoveryLevels = initialRiskDistance > 0
+      ? quickScalpRecoveryLevels({
+          side: position.side,
+          entryFill: entry,
+          stopReference: position.quickScalpStopInitial,
+          existingTargetReference: position.quickScalpTargetReference,
+          partialAtR: cfg.quickScalpPartialAtR,
+          finalTargetR: cfg.quickScalpFinalTargetR
+        })
+      : null;
+
+    if (!(Number(position.quickScalpPartialReference) > 0) && recoveryLevels) {
+      position.quickScalpPartialReference = recoveryLevels.partialReference;
+      position.quickScalpPartialAtR = recoveryLevels.partialAtR;
+      position.quickScalpPartialClosePct = cfg.quickScalpPartialClosePct;
+    }
+
+    if (typeof position.quickScalpPartialTaken !== 'boolean') {
+      position.quickScalpPartialTaken = false;
+    }
+
+    if (recoveryLevels && Number(position.quickScalpTargetReference) > 0) {
+      position.quickScalpTargetReference = recoveryLevels.finalTargetReference;
+      position.quickScalpFinalTargetR = recoveryLevels.finalTargetR;
+
+      if (recoveryLevels.extendedExistingTarget) {
+        const economics = quickScalpNetAtReference({
+          side: position.side,
+          entryFill: position.entryFill,
+          qty: position.initialQty,
+          entryFee: position.entryFee,
+          exitReference: position.quickScalpTargetReference,
+          feeRate: cfg.feeRate,
+          slippageBps: cfg.slippageBps
+        });
+        if (economics && Number.isFinite(economics.net)) {
+          position.quickScalpTargetNetUsdc = economics.net;
+          position.quickScalpTargetNetPct =
+            Number(position.initialNotional) > 0
+              ? economics.net / Number(position.initialNotional) * 100
+              : Number(position.quickScalpTargetNetPct || 0);
+        }
+      }
+    }
+
     const activeLockStage = Number(position.quickProfitLockStage || 0);
-
-    const targetHit =
-      quickScalpTargetTouched(
-        position,
-        high,
-        low
-      );
-
-    const quickStopHit =
-      quickScalpStopTouched(
-        position,
-        high,
-        low
-      );
+    const partialTaken = Boolean(position.quickScalpPartialTaken);
+    const partialHit =
+      cfg.quickScalpPartialEnabled &&
+      !partialTaken &&
+      quickScalpPartialTouched(position, high, low);
+    const targetHit = quickScalpTargetTouched(position, high, low);
+    const quickStopHit = quickScalpStopTouched(position, high, low);
 
     const stopOutcomeLabel = () => {
-      const mfeR = Number(position.mfeR || 0);
-      if (Number(position.stage || 0) > 0) {
-        return `STOP GAIN QUICK após TP${position.stage}`;
+      if (partialTaken) {
+        return `QUICK STOP PROTEGIDO APÓS PARCIAL (+${Number(position.mfeR || 0).toFixed(2)}R MFE)`;
       }
       if (activeLockStage >= 2) {
-        return `TRAILING STOP QUICK (+${mfeR.toFixed(2)}R MFE)`;
-      }
-      if (activeLockStage === 1) {
-        return `BREAK-EVEN QUICK (+${mfeR.toFixed(2)}R MFE)`;
+        return `TRAILING STOP QUICK (+${Number(position.mfeR || 0).toFixed(2)}R MFE)`;
       }
       return `QUICK SCALP STOP -${Number(position.quickScalpStopNetPct || 0).toFixed(2)}% NET`;
     };
 
-    if (targetHit && quickStopHit) {
-      const targetFirst =
-        quickScalpTargetFirst(
-          position,
-          fastTf
-        );
-
-      const result =
-        closeRemainingAt(
-          position,
-          targetFirst
-            ? position.quickScalpTargetReference
-            : position.quickScalpStopReference,
-          targetFirst
-            ? `QUICK SCALP TP +${Number(position.quickScalpTargetNetPct || 0).toFixed(2)}% NET`
-            : stopOutcomeLabel()
-        );
-
-      events.push(
-        positionCloseMessage(result.closed)
+    const realizeQuickPartial = () => {
+      const pct = Math.max(10, Math.min(90, Number(position.quickScalpPartialClosePct || cfg.quickScalpPartialClosePct)));
+      const qty = position.initialQty * pct / 100;
+      const leg = closeQty(
+        position,
+        qty,
+        position.quickScalpPartialReference,
+        `QUICK PARCIAL ${Number(position.quickScalpPartialAtR || cfg.quickScalpPartialAtR).toFixed(2)}R (${pct.toFixed(0)}%)`
       );
+      if (!leg) return null;
 
-      return events;
-    }
+      position.quickScalpPartialTaken = true;
+      position.quickScalpPartialAt = Date.now();
+      position.quickProfitLockStage = Math.max(1, Number(position.quickProfitLockStage || 0));
 
-    if (targetHit) {
-      const result =
-        closeRemainingAt(
-          position,
-          position.quickScalpTargetReference,
-          `QUICK SCALP TP +${Number(position.quickScalpTargetNetPct || 0).toFixed(2)}% NET`
-        );
-
-      events.push(
-        positionCloseMessage(result.closed)
+      // O lucro realizado na parcial permite proteger o restante acima do custo.
+      const protectedStop = profitProtectStopReference(
+        position,
+        profitProtectTargetNet(position)
       );
+      position.quickScalpStopReference = moreProtectiveStop(
+        position,
+        position.quickScalpStopReference,
+        protectedStop
+      );
+      position.stopCurrent = moreProtectiveStop(
+        position,
+        position.stopCurrent,
+        position.quickScalpStopReference
+      );
+      registerStopUpdate(position);
+      return leg;
+    };
 
-      return events;
-    }
-
-    if (quickStopHit) {
-      const result =
-        closeRemainingAt(
+    // Se STOP e parcial/alvo ocorrerem no mesmo candle, usa o critério moderado.
+    if (quickStopHit && (partialHit || targetHit)) {
+      const conflictTarget = targetHit
+        ? Number(position.quickScalpTargetReference)
+        : Number(position.quickScalpPartialReference);
+      const targetFirst = quickScalpLevelFirst(position, fastTf, conflictTarget);
+      if (!targetFirst) {
+        const result = closeRemainingAt(
           position,
           position.quickScalpStopReference,
           stopOutcomeLabel()
         );
-
-      events.push(
-        positionCloseMessage(result.closed)
+        events.push(positionCloseMessage(result.closed));
+        return events;
+      }
+      // O nível favorável é processado; a proteção recém-movida só vale no próximo candle.
+    } else if (quickStopHit) {
+      const result = closeRemainingAt(
+        position,
+        position.quickScalpStopReference,
+        stopOutcomeLabel()
       );
-
+      events.push(positionCloseMessage(result.closed));
       return events;
     }
 
-    // QUICK SCALP TIME EXIT desativado: posição só encerra por TP, Stop, Break-Even ou Profit Lock.
-
-    // Atualiza Progressive Profit Lock apenas para o PRÓXIMO candle fechado,
-    // usando o progresso REAL até o alvo Quick (50% ativa Break-Even, 75% trava 50% do lucro)
-    // e garantindo que o novo stop nunca fique à frente do preço atual (mark).
-    const notional = Number(position.initialNotional || 0);
-    const targetNetUsdc = Number(position.quickScalpTargetNetUsdc || (notional * 0.0095));
-    const quickTargetRef = Number(position.quickScalpTargetReference || 0);
-    const quickTargetDist =
-      quickTargetRef > 0
-        ? Math.abs(quickTargetRef - Number(position.entryFill))
-        : 0;
-    const bestFavPrice = Number(position.maxFavorablePrice || position.entryFill);
-    const bestFavMove =
-      position.side === 'LONG'
-        ? Math.max(0, bestFavPrice - Number(position.entryFill))
-        : Math.max(0, Number(position.entryFill) - bestFavPrice);
-    const quickProgress =
-      quickTargetDist > 0
-        ? bestFavMove / quickTargetDist
-        : 0;
-
-    const stopSafeVsMark = candidateStop =>
-      Number.isFinite(candidateStop) &&
-      candidateStop > 0 &&
-      (
-        !Number.isFinite(mark) ||
-        mark <= 0 ||
-        (position.side === 'LONG' ? candidateStop < mark : candidateStop > mark)
+    if (targetHit) {
+      if (!position.quickScalpPartialTaken && cfg.quickScalpPartialEnabled) {
+        const leg = realizeQuickPartial();
+        if (leg) {
+          events.push(partialMessage(position, leg, `PARCIAL ${Number(position.quickScalpPartialAtR || cfg.quickScalpPartialAtR).toFixed(2)}R`));
+        }
+      }
+      const result = closeRemainingAt(
+        position,
+        position.quickScalpTargetReference,
+        `QUICK FINAL TP +${Number(position.quickScalpFinalTargetR || cfg.quickScalpFinalTargetR).toFixed(2)}R`
       );
+      events.push(positionCloseMessage(result.closed));
+      return events;
+    }
 
-    if (quickProgress >= 0.75 && notional > 0 && activeLockStage < 2) {
-      // Aos 75% do alvo Quick, trava 50% do lucro líquido (+1.10% NET no alvo +2.20%)
-      const lockNetUsdc = Math.max(targetNetUsdc * 0.50, notional * 0.0045);
-      const lockStop = profitProtectStopReference(position, lockNetUsdc);
-      if (stopSafeVsMark(lockStop)) {
-        position.quickScalpStopReference = moreProtectiveStop(
-          position,
-          position.quickScalpStopReference,
-          lockStop
-        );
-        position.stopCurrent = moreProtectiveStop(
-          position,
-          position.stopCurrent,
-          lockStop
-        );
-        position.quickProfitLockStage = 2;
-        registerStopUpdate(position);
+    if (partialHit) {
+      const leg = realizeQuickPartial();
+      if (leg) {
+        events.push(partialMessage(position, leg, `PARCIAL ${Number(position.quickScalpPartialAtR || cfg.quickScalpPartialAtR).toFixed(2)}R`));
         saveState();
       }
-    } else if (quickProgress >= 0.50 && notional > 0 && activeLockStage < 1) {
-      // Aos 50% do alvo Quick, move stop para Break-Even com folga de taxas (+0.15% NET)
-      const beNetUsdc = notional * 0.0015;
-      const beStop = profitProtectStopReference(position, beNetUsdc);
-      if (stopSafeVsMark(beStop)) {
-        position.quickScalpStopReference = moreProtectiveStop(
+      return events;
+    }
+
+    // Revisão temporal: 90m é checkpoint, não stop por tempo.
+    // Só encerra se houver lucro líquido estimado + pouco progresso atual + deterioração confirmada.
+    const ageMin = (Date.now() - Number(position.openedAt || Date.now())) / 60000;
+    if (ageMin >= Number(position.quickScalpMaxMinutes || cfg.quickScalpMaxMinutes)) {
+      const stale = adaptiveStaleAssessment(
+        position,
+        snap,
+        mark,
+        ageMin,
+        cfg,
+        { stopTouched: false, targetTouched: false }
+      );
+      const estimatedNet = estimatePositionNetAtReference(position, mark);
+      const timeExitDecision = quickScalpTimeExitDecision({
+        ageMin,
+        maxMinutes: Number(position.quickScalpMaxMinutes || cfg.quickScalpMaxMinutes),
+        progressR: stale.progressR,
+        maxProgressR: cfg.quickScalpTimeExitMaxProgressR,
+        deteriorationCount: stale.deteriorationCount,
+        minDeteriorationCount: cfg.quickScalpTimeExitDeteriorationCount,
+        structureDeteriorated: stale.structureDeteriorated,
+        estimatedNet
+      });
+
+      if (timeExitDecision.close) {
+        const result = closeRemainingAt(
           position,
-          position.quickScalpStopReference,
-          beStop
+          mark,
+          `QUICK TIME EXIT ${Math.round(ageMin)}m · lucro líquido +${estimatedNet.toFixed(2)} USDC`
         );
-        position.stopCurrent = moreProtectiveStop(
-          position,
-          position.stopCurrent,
-          beStop
+        events.push(positionCloseMessage(result.closed));
+        return events;
+      }
+
+      if (!position.quickScalpTimeExitCheckpointNotified) {
+        position.quickScalpTimeExitCheckpointNotified = true;
+        events.push(
+          `⏳ <b>QUICK CHECKPOINT ${Math.round(ageMin)}m — ${position.symbol} ${position.side}</b>\n` +
+          `PnL líquido estimado: ${estimatedNet >= 0 ? '+' : ''}${estimatedNet.toFixed(2)} USDC. ` +
+          `${estimatedNet > 0 ? 'Sem deterioração suficiente ou ainda há progresso; posição mantida.' : 'Sem lucro líquido; posição mantida.'}\n` +
+          `🛡 Stop e alvo continuam ativos.`
         );
-        position.quickProfitLockStage = 1;
-        registerStopUpdate(position);
         saveState();
       }
     }
 
-    // Impede que posições ELITE QUICK SCALP vazem para TP1 (50%) / Stale do High Accuracy
+    // Não aplica profit-lock antigo de 50%/75%: a parcial em 1R é a nova proteção.
+    // O Quick continua isolado do TP1/TP2/TP3 do High Accuracy.
     return events;
   } else {
     // Trades Swing / Runner: ativa Break-Even apenas após +0.70R para não matar trades antes do TP1
@@ -5041,14 +5241,19 @@ function updateOnePosition(position, snap) {
     position.staleLastAssessmentAt =
       Date.now();
 
-    if (stale.hardStale) {
+    if (
+      stale.hardStale &&
+      stale.deteriorationCount >= cfg.scalpStaleDeteriorationCount &&
+      stale.structureDeteriorated &&
+      estimatePositionNetAtReference(position, mark) > 0
+    ) {
       position.staleBadChecks = 0;
 
       const result =
         closeRemainingAt(
           position,
           mark,
-          `SCALP STALE HARD ${Math.round(cfg.scalpStaleMaxMin)}m`
+          `SCALP STALE ${Math.round(cfg.scalpStaleMaxMin)}m · lucro líquido`
         );
 
       events.push(
@@ -6233,7 +6438,7 @@ export function paperPerformanceText() {
           t =>
             t?.quickScalpEnabled === true &&
             t?.quickScalpMode ===
-              'ELITE_QUICK_V1_9_3'
+              'ELITE_QUICK_V1_12_0'
         )
         .slice(0, 40)
     );
@@ -6245,7 +6450,7 @@ export function paperPerformanceText() {
           t =>
             t?.quickScalpEnabled === true &&
             t?.quickScalpMode !==
-              'ELITE_QUICK_V1_9_3'
+              'ELITE_QUICK_V1_12_0'
         )
         .slice(0, 40)
     );
@@ -6336,7 +6541,7 @@ export function paperPerformanceText() {
       ),
     '',
     '<b>Execução Quick</b>',
-    `• ELITE QUICK V1.9.3: ${eliteQuickMetrics.total} · ` +
+    `• ELITE QUICK V1.12.0: ${eliteQuickMetrics.total} · ` +
       `${eliteQuickMetrics.wins}W/${eliteQuickMetrics.losses}L · ` +
       `WR ${eliteQuickMetrics.winRate.toFixed(1)}% · PF ${fmtPf(eliteQuickMetrics.profitFactor)} · ` +
       `${fmtSigned(eliteQuickMetrics.pnl)} USDC · MFE +${eliteQuickMetrics.avgMfe.toFixed(2)}R / MAE -${eliteQuickMetrics.avgMae.toFixed(2)}R`,
@@ -6409,7 +6614,7 @@ export function paperPerformanceText() {
           `• ${x.label}: ${x.metrics.total} · PF ${fmtPf(x.metrics.profitFactor)} · ${fmtSigned(x.metrics.pnl)} USDC`
       ),
     '',
-    `<i>Circuit breaker: ${cfg.performanceLookback} últimos do grupo · mínimo ${cfg.performanceMinTrades} · PF abaixo de ${cfg.performanceMinProfitFactor.toFixed(2)} · loss streak ${cfg.performanceRecentLosses}+ · pausa ${cfg.performancePauseMin.toFixed(0)}m.</i>`
+    `<i>${cfg.performanceGuardEnabled ? `Circuit breaker: ${cfg.performanceLookback} últimos do grupo · mínimo ${cfg.performanceMinTrades} · PF abaixo de ${cfg.performanceMinProfitFactor.toFixed(2)} · loss streak ${cfg.performanceRecentLosses}+ · pausa ${cfg.performancePauseMin.toFixed(0)}m.` : 'Circuit breaker INATIVO · sem pausa dinâmica por lado/setup.'}</i>`
   ];
 
   return lines.join(
@@ -6452,7 +6657,7 @@ export function paperStatusText() {
       : null;
 
   return [
-    '⚡ <b>PAPER TRADING — V1.11.1 FAST ENTRY</b>',
+    '⚡ <b>PAPER TRADING — V1.12.0 PROFIT RECOVERY</b>',
     '',
     `Status: ${cfg.enabled ? '✅ ATIVO' : '⛔ DESATIVADO'} · ${state.paused ? '⏸ PAUSADO' : '▶️ RODANDO'}`,
     `💰 Banca inicial: ${state.startingBalance.toFixed(2)} USDC`,
@@ -6466,8 +6671,8 @@ export function paperStatusText() {
     `🔒 1 posição por moeda: ${cfg.onePositionPerSymbol ? 'ATIVO' : 'INATIVO'}`,
     `🧯 Loss Brake: ${cfg.lossBrakeEnabled ? 'ATIVO' : 'INATIVO'} · após ${cfg.lossBrakeConsecutive} perdas: +${cfg.lossBrakeScoreBoost} score / +${cfg.lossBrakeAiBoost}% IA por ${cfg.lossBrakeMinutes}m`,
     `🧠 Performance Guard: ${cfg.performanceGuardEnabled ? 'ATIVO' : 'INATIVO'} · lado/setup · janela ${cfg.performanceLookback} · pausa ${cfg.performancePauseMin.toFixed(0)}m`,
-    `🟠 Side Probation: ${cfg.sideProbationEnabled ? 'ATIVO' : 'INATIVO'} · recuperação PF ${cfg.sideRecoveryMinProfitFactor.toFixed(2)}+ / WR ${cfg.sideRecoveryMinWinRatePct.toFixed(0)}%+`,
-    `🧭 Setup Probation: ${cfg.setupProbationEnabled ? 'ATIVO' : 'INATIVO'} · recuperação PF ${cfg.setupRecoveryMinProfitFactor.toFixed(2)}+ / WR ${cfg.setupRecoveryMinWinRatePct.toFixed(0)}%+`,
+    `🟠 Side Probation: ${cfg.performanceGuardEnabled && cfg.sideProbationEnabled ? 'ATIVO' : 'INATIVO'} · recuperação PF ${cfg.sideRecoveryMinProfitFactor.toFixed(2)}+ / WR ${cfg.sideRecoveryMinWinRatePct.toFixed(0)}%+`,
+    `🧭 Setup Probation: ${cfg.performanceGuardEnabled && cfg.setupProbationEnabled ? 'ATIVO' : 'INATIVO'} · recuperação PF ${cfg.setupRecoveryMinProfitFactor.toFixed(2)}+ / WR ${cfg.setupRecoveryMinWinRatePct.toFixed(0)}%+`,
     `🌦 Regime Filter: PULLBACK só TREND · 4H vira peso de score · BREAKOUT priorizado EXPANSION`,
     `✅ Confirmed Entry: Pullback abre somente após o próximo 5m fechar além do candle gatilho`,
     `🎯 Strategy Profile: ${cfg.strategyProfile} · High Accuracy ${cfg.highAccuracyEnabled ? 'ATIVO' : 'INATIVO'}`,
@@ -6487,14 +6692,15 @@ export function paperStatusText() {
     `⚡ Elite Quick: ${cfg.quickScalpEnabled ? 'ATIVO' : 'INATIVO'} · elite-only ${cfg.quickScalpEliteOnly ? 'SIM' : 'NÃO'} · fallback Runner ${cfg.quickScalpFallbackRunner ? 'SIM' : 'NÃO'}`,
     `🔔 Feedback PAPER bloqueado: ${cfg.notifyBlockedSignals ? 'ATIVO' : 'INATIVO'}`,
     `💵 Execução Elite: ${cfg.quickScalpMarginUsdc.toFixed(2)} USDC x ${cfg.quickScalpLeverage} = ${(cfg.quickScalpMarginUsdc * cfg.quickScalpLeverage).toFixed(2)} USDC · máx ${cfg.quickScalpMaxOpen} posição`,
-    `🎯 Quick NET: +${cfg.quickScalpTargetNetPct.toFixed(2)}% (+${(cfg.quickScalpMarginUsdc * cfg.quickScalpLeverage * cfg.quickScalpTargetNetPct / 100).toFixed(2)} USDC) · stop -${cfg.quickScalpStopNetPct.toFixed(2)}% (-${(cfg.quickScalpMarginUsdc * cfg.quickScalpLeverage * cfg.quickScalpStopNetPct / 100).toFixed(2)} USDC) · ${cfg.quickScalpMaxMinutes.toFixed(0)}m`,
+    `🎯 Quick NET base: +${cfg.quickScalpTargetNetPct.toFixed(2)}% · stop -${cfg.quickScalpStopNetPct.toFixed(2)}% · revisão ${cfg.quickScalpMaxMinutes.toFixed(0)}m`,
+    `🪙 Quick Profit Recovery: ${cfg.quickScalpPartialEnabled ? `${cfg.quickScalpPartialClosePct.toFixed(0)}% em +${cfg.quickScalpPartialAtR.toFixed(2)}R` : 'parcial OFF'} · alvo final ≥${cfg.quickScalpFinalTargetR.toFixed(2)}R · saída temporal só com lucro líquido + deterioração`,
     `🚦 Momentum Quick/HA: mínimo ${cfg.quickMinMomentumConfirmations}/3 confirmações`,
     `↩️ Quick PB legado: score ${cfg.quickPullbackMinScore}+ · IA ${cfg.quickPullbackMinAi}%+ · chase ≤${cfg.quickPullbackMaxChaseAtr.toFixed(2)} ATR · trigger execução ${cfg.quickPullbackMinTriggerQuality}/5+`,
     `🚀 Quick BO: score ${cfg.quickBreakoutMinScore}+ · IA ${cfg.quickBreakoutMinAi}%+ · vol ${cfg.quickBreakoutMinVolume.toFixed(2)}x+ · EXPANSION · corpo ≤${cfg.quickBreakoutMaxBodyAtr.toFixed(2)} ATR · dist EMA ≤${cfg.quickBreakoutMaxDistanceAtr.toFixed(2)} ATR`,
     `🧮 Quick Economics Guard: R:R ≥${cfg.quickMinRewardRisk.toFixed(2)} · break-even ≤${cfg.quickMaxBreakEvenPct.toFixed(0)}% · ladder Net R/R antigo IGNORADO no Quick`,
     `⚡ Scalp: ${cfg.scalpMode ? 'ATIVO' : 'INATIVO'} · stale adaptativo ${cfg.scalpStaleMin}/${cfg.scalpStaleMaxMin} min`,
     `⏳ Adaptive Hold: ${cfg.adaptiveHoldEnabled ? 'ATIVO' : 'INATIVO'} · checkpoint ${cfg.maxHoldHours.toFixed(1)}h · após TP1 sem timeout · sem TP1 máx ${cfg.adaptiveHoldHardMaxHours > 0 ? `${cfg.adaptiveHoldHardMaxHours.toFixed(1)}h` : 'OFF'}`,
-    `⏳ Stale: ${cfg.scalpStaleConsecutiveChecks} checks · ${cfg.scalpStaleDeteriorationCount}/3 deteriorações · MFE ${cfg.scalpStaleMinProgressR.toFixed(2)}R/${cfg.scalpStaleHardProgressR.toFixed(2)}R`,
+    `⏳ Stale: ${cfg.scalpStaleConsecutiveChecks} checks · ${cfg.scalpStaleDeteriorationCount}/3 deteriorações · 90m só fecha com lucro líquido · MFE ${cfg.scalpStaleMinProgressR.toFixed(2)}R/${cfg.scalpStaleHardProgressR.toFixed(2)}R`,
     `🧠 Smart Stop: estrutura 5m + ATR · alvo 1.25–2.00 ATR`,
     `🧭 Entradas: PULLBACK preferencial + BREAKOUT FORTE`,
     `🌐 Scanner: universo dinâmico 40–50 líquidos · frequência vem da cobertura, não de afrouxar risco`,

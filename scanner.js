@@ -4200,7 +4200,7 @@ export function signalText(s) {
 
     `🧠 ${s.reasons.slice(0, 4).join(' • ')}\n\n` +
 
-    `<i>V1.11.1: Fast Entry · 1 candle · 4H com peso · OI neutro permitido · Google Sync preservado. ` +
+    `<i>V1.12.0: Fast Entry + Profit Recovery · 1 candle · 4H com peso · OI neutro permitido · Google Sync preservado. ` +
     `Futuros envolvem risco elevado e liquidação.</i>`
   );
 }

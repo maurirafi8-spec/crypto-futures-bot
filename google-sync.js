@@ -1,4 +1,4 @@
-const BOT_VERSION = '1.11.1-fast-entry';
+const BOT_VERSION = '1.12.0-profit-recovery';
 
 function boolEnv(name, fallback = false) {
   const raw = process.env[name];

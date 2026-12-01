@@ -1,0 +1,7 @@
+.env
+env.production
+node_modules/
+paper-state.json
+paper-state.json.tmp
+*.log
+.DS_Store

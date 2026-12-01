@@ -97,6 +97,77 @@ export function referenceForTargetNet({
 }
 
 /**
+ * Níveis de recuperação do Quick em múltiplos de R.
+ * O alvo final nunca fica mais perto do que o alvo NET já calculado.
+ */
+export function quickScalpRecoveryLevels({
+  side,
+  entryFill,
+  stopReference,
+  existingTargetReference,
+  partialAtR = 1.0,
+  finalTargetR = 1.5
+} = {}) {
+  const entry = n(entryFill, NaN);
+  const stop = n(stopReference, NaN);
+  const existingTarget = n(existingTargetReference, NaN);
+  const direction = u(side) === 'SHORT' ? -1 : 1;
+  const riskDistance = Math.abs(entry - stop);
+
+  if (!Number.isFinite(entry) || !Number.isFinite(stop) || entry <= 0 || riskDistance <= 0) {
+    return null;
+  }
+
+  const partialR = Math.max(0.1, n(partialAtR, 1));
+  const finalR = Math.max(0.1, n(finalTargetR, 1.5));
+  const existingTargetDistance = Number.isFinite(existingTarget)
+    ? Math.max(0, direction * (existingTarget - entry))
+    : 0;
+  const finalTargetDistance = Math.max(existingTargetDistance, riskDistance * finalR);
+
+  return {
+    riskDistance,
+    partialReference: entry + direction * riskDistance * partialR,
+    finalTargetReference: entry + direction * finalTargetDistance,
+    partialAtR: partialR,
+    finalTargetR: finalTargetDistance / riskDistance,
+    extendedExistingTarget: existingTargetDistance < riskDistance * finalR
+  };
+}
+
+/**
+ * Saída temporal inteligente: nunca fecha por tempo se o PnL líquido não for positivo.
+ * Também exige pouco progresso atual e deterioração estrutural confirmada.
+ */
+export function quickScalpTimeExitDecision({
+  ageMin,
+  maxMinutes = 90,
+  progressR,
+  maxProgressR = 0.25,
+  deteriorationCount,
+  minDeteriorationCount = 2,
+  structureDeteriorated = false,
+  estimatedNet
+} = {}) {
+  if (n(ageMin, 0) < n(maxMinutes, 90)) {
+    return { close: false, reason: 'before_time_checkpoint' };
+  }
+  if (!(n(estimatedNet, 0) > 0)) {
+    return { close: false, reason: 'not_net_profitable' };
+  }
+  if (n(progressR, Infinity) > n(maxProgressR, 0.25)) {
+    return { close: false, reason: 'progress_still_valid' };
+  }
+  if (n(deteriorationCount, 0) < n(minDeteriorationCount, 2)) {
+    return { close: false, reason: 'insufficient_deterioration' };
+  }
+  if (!structureDeteriorated) {
+    return { close: false, reason: 'structure_not_deteriorated' };
+  }
+  return { close: true, reason: 'net_profit_and_stale_structure' };
+}
+
+/**
  * Níveis de execução do scalp com alvos fora do ruído de 5 minutos
  */
 export function quickScalpLevels({

@@ -4296,7 +4296,7 @@ async function doScan({
     const directPaperBlocks =
       new Map();
 
-    // V1.11.1 FAST ENTRY:
+    // V1.12.0 PROFIT RECOVERY:
     // Pullback aprovado pela IA NÃO abre imediatamente.
     // Primeiro passa pelo gate PAPER e vira ARMED; a entrada real acontece
     // somente se o próximo candle 5m FECHADO confirmar o rompimento.
@@ -4622,7 +4622,9 @@ function blofinExecutionHistoryText() {
     const timeStr = e.timestamp ? new Date(e.timestamp).toLocaleTimeString('pt-BR') : '';
     lines.push(
       `${icon} ${classIcon} <b>${e.instId} ${sideIcon} ${e.side}</b> (${e.mode})\n` +
-      `⏱ ${timeStr} · ⚙️ ${e.leverage}x · 💵 Notional: ${Number(e.notionalUsdt || 0).toFixed(2)}\n` +
+      `⏱ ${timeStr} · ⚙️ ${e.leverage}x · 💵 Notional: ${Number(e.notionalUsdt || 0).toFixed(2)}` +
+      `${Number(e.marginUsdt || 0) > 0 ? ` · Margem: ${Number(e.marginUsdt).toFixed(2)}` : ''}` +
+      `${e.sizedDown ? ' · ajustada ao saldo disponível' : ''}\n` +
       `🎯 Entrada: ${e.entryPrice ?? '—'}` +
       `${e.takeProfit ? ` · TP: ${e.takeProfit}` : ''}` +
       `${e.stopLoss ? ` · SL: ${e.stopLoss}` : ''}\n` +
@@ -4652,6 +4654,8 @@ async function blofinPositionsText() {
     lines.push(
       `${sideIcon} <b>${p.instId} ${p.side}</b> (${p.leverage}x ${p.marginMode})\n` +
       `📦 Contratos: ${p.contracts}\n` +
+      `${p.initialMarginUsdt > 0 ? `🔒 Margem inicial: ${p.initialMarginUsdt.toFixed(2)} USDT\n` : ''}` +
+      `${p.liquidationPrice > 0 ? `⚠️ Liquidação estimada: ${p.liquidationPrice}\n` : ''}` +
       `🎯 Entrada: ${p.avgPrice} · Mark: ${p.markPrice}\n` +
       `${pnlIcon} PnL Não Realizado: <b>${p.unrealizedPnl >= 0 ? '+' : ''}${p.unrealizedPnl.toFixed(4)} USDT</b>`
     );
@@ -4693,7 +4697,9 @@ async function blofinStatusText() {
       `💰 <b>Saldo Futuros BloFin:</b>\n` +
       `  • Total: <b>${acct.balanceUsdt.toFixed(2)} USDT</b>\n` +
       `  • Disponível: <b>${acct.availableUsdt.toFixed(2)} USDT</b>\n` +
-      `  • Congelado (Margem): <b>${acct.frozenUsdt.toFixed(2)} USDT</b>`;
+      `  • Saldo congelado: <b>${Number(acct.frozenUsdt || 0).toFixed(2)} USDT</b>\n` +
+      `  • Margem inicial nas posições: <b>${Number(acct.marginUsedUsdt || 0).toFixed(2)} USDT</b>\n` +
+      `  • Margem em ordens abertas: <b>${Number(acct.orderFrozenUsdt || 0).toFixed(2)} USDT</b>`;
   } else if (cfg.hasCredentials) {
     balanceText = `⚠️ <b>Saldo:</b> ${acct.message}`;
   } else {
@@ -4887,7 +4893,7 @@ async function handleMessage(msg) {
     await sendMessage(
       cfg.token,
       activeChatId,
-      '🤖 <b>Crypto Futures Scanner V1.11.1 FAST ENTRY</b>\n\n' +
+      '🤖 <b>Crypto Futures Scanner V1.12.0 PROFIT RECOVERY</b>\n\n' +
       'Comandos:\n' +
       '/scan — varrer o próximo lote agora\n' +
       '/scheduler — ver rotação automática de 1 minuto\n' +
@@ -4935,7 +4941,7 @@ async function handleMessage(msg) {
     await sendMessage(
       cfg.token,
       activeChatId,
-      `✅ Online — V1.11.1 FAST ENTRY\n` +
+      `✅ Online — V1.12.0 PROFIT RECOVERY\n` +
       `⏱ Scan: ${cfg.intervalMin} min\n` +
       `🛡 Modo: CONFIDENCE GUARD V1.5.9\n` +
       `🤖 APPROVE exige confidence válida; ausente/0% vira WAIT\n` +
@@ -5482,7 +5488,7 @@ http.createServer(async (req, res) => {
   res.end(JSON.stringify({
     ok: true,
     service: 'crypto-futures-scanner',
-    version: '1.11.1-fast-entry',
+    version: '1.12.0-profit-recovery',
     scanning,
     activeSignals: 0,
     legacyTrackerEnabled: false,
@@ -5544,7 +5550,7 @@ http.createServer(async (req, res) => {
   }));
 }).listen(cfg.port, () => console.log(`HTTP :${cfg.port}`));
 
-console.log('Crypto Futures Scanner V1.11.1 FAST ENTRY pronto ✅');
+console.log('Crypto Futures Scanner V1.12.0 PROFIT RECOVERY pronto ✅');
 
 // Em rolling deploy o processo antigo do Render pode permanecer vivo por
 // alguns segundos. Um pequeno atraso evita duas instâncias consumindo a

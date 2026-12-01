@@ -1,12 +1,12 @@
 // ==============================================================
-// BLOFIN EXECUTOR V1.3 — DUAL-SIGNATURE & AUTO-ENVIRONMENT DETECT
+// BLOFIN EXECUTOR V1.4 — MARGIN-AWARE + HEDGE-SAFE
 // Suporte nativo a Modo Demo (Sandbox) e Conta Real na BloFin
 // Suporta: Criptomoedas (BTC, ETH, SOL, SUI, etc.) e Ações (TSLA, NVDA, AAPL, etc.)
 // ==============================================================
 
 import crypto from 'node:crypto';
 
-export const BLOFIN_EXECUTOR_VERSION = 'V1.3 Dual-Engine';
+export const BLOFIN_EXECUTOR_VERSION = 'V1.4 Margin-Aware + Hedge-Safe';
 
 const LIVE_API_URL = 'https://openapi.blofin.com';
 const DEMO_API_URL = 'https://demo-trading-openapi.blofin.com';
@@ -86,6 +86,7 @@ export function blofinConfig() {
     hasCredentials,
     leverage: Math.trunc(numEnv('BLOFIN_LEVERAGE', 5, 1, 50)),
     marginUsdt: numEnv('BLOFIN_MARGIN_USDT', 12, 1, 10000),
+    marginReserveUsdt: numEnv('BLOFIN_MARGIN_RESERVE_USDT', 0.50, 0, 1000),
     marginMode: String(process.env.BLOFIN_MARGIN_MODE || 'cross').toLowerCase(),
     maxOpenPositions: Math.trunc(numEnv('BLOFIN_MAX_OPEN_POSITIONS', 4, 1, 20)),
     stocksEnabled: boolEnv('BLOFIN_STOCKS_ENABLED', true),
@@ -353,6 +354,110 @@ export async function testBlofinConnectivity() {
   }
 }
 
+function parseBlofinBalanceData(data) {
+  const details = Array.isArray(data)
+    ? data
+    : (Array.isArray(data?.details) ? data.details : []);
+  const usdt = details.find(d => String(d?.currency || '').toUpperCase() === 'USDT');
+  if (!usdt) return null;
+
+  const totalEquity = Number(data?.totalEquity || usdt.equity || usdt.balance || 0);
+  const availableRaw = usdt.available ?? usdt.availableEquity ?? data?.availableBalance;
+  const availableUsdt = availableRaw == null ? NaN : Number(availableRaw);
+  const balanceUsdt = Number(usdt.equity || usdt.balance || totalEquity || 0);
+
+  return {
+    balanceUsdt,
+    availableUsdt,
+    frozenUsdt: Number(usdt.frozen || 0),
+    orderFrozenUsdt: Number(usdt.orderFrozen || 0),
+    totalEquityUsdt: totalEquity,
+    availableKnown: Number.isFinite(availableUsdt)
+  };
+}
+
+export function normalizeBlofinPosition(p, leverageFallback = 5) {
+  const qty = Number(p?.positions ?? p?.contracts ?? 0);
+  const rawPositionSide = String(p?.positionSide || 'net').toLowerCase();
+  if (!Number.isFinite(qty) || qty === 0) return null;
+
+  const side = rawPositionSide === 'long'
+    ? 'LONG'
+    : rawPositionSide === 'short'
+      ? 'SHORT'
+      : (qty >= 0 ? 'LONG' : 'SHORT');
+
+  const contracts = Math.abs(qty);
+  const availablePositionsRaw = Number(p?.availablePositions);
+
+  return {
+    instId: p.instId,
+    positionId: p.positionId || null,
+    positionSide: rawPositionSide,
+    side,
+    contracts,
+    availableContracts: Number.isFinite(availablePositionsRaw)
+      ? Math.max(0, availablePositionsRaw)
+      : contracts,
+    avgPrice: Number(p.averagePrice || p.avgPrice || p.openAvgPrice || 0),
+    markPrice: Number(p.markPrice || 0),
+    unrealizedPnl: Number(p.unrealizedPnl || p.upl || 0),
+    initialMarginUsdt: Number(p.initialMargin || 0),
+    maintenanceMarginUsdt: Number(p.maintenanceMargin || 0),
+    liquidationPrice: Number(p.liquidationPrice || 0),
+    marginRatio: Number(p.marginRatio || 0),
+    leverage: Number(p.leverage || leverageFallback),
+    marginMode: p.marginMode || 'cross'
+  };
+}
+
+export function roundContractsDown(rawContracts, lotSize, minSize) {
+  const raw = Number(rawContracts);
+  const lot = Number(lotSize) > 0 ? Number(lotSize) : 1;
+  const minimum = Number(minSize) > 0 ? Number(minSize) : lot;
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  const precision = (String(lot).split('.')[1] || '').length;
+  const rounded = Math.floor((raw + 1e-12) / lot) * lot;
+  const normalized = Number(rounded.toFixed(Math.min(12, precision + 2)));
+  return normalized >= minimum ? normalized : 0;
+}
+
+async function getBlofinFuturesBalance(cfg = blofinConfig()) {
+  let res = await blofinRequest(
+    'GET',
+    '/api/v1/account/balance?productType=USDT-FUTURES',
+    null,
+    cfg
+  );
+  let parsed = res.ok ? parseBlofinBalanceData(res.data) : null;
+
+  // Fallback para a rota de ativos; nunca substitui available ausente por equity total.
+  if (!parsed || !parsed.availableKnown) {
+    const fallback = await blofinRequest(
+      'GET',
+      '/api/v1/asset/balances?accountType=futures',
+      null,
+      cfg
+    );
+    const fallbackParsed = fallback.ok ? parseBlofinBalanceData(fallback.data) : null;
+    if (fallbackParsed?.availableKnown) {
+      res = fallback;
+      parsed = fallbackParsed;
+    }
+  }
+
+  if (!res.ok) {
+    return { ok: false, response: res, message: res?.msg || 'Não foi possível consultar o saldo Futures.' };
+  }
+  if (!parsed) {
+    return { ok: false, response: res, message: 'A API respondeu, mas não retornou o detalhe do saldo USDT Futures.' };
+  }
+  if (!parsed.availableKnown) {
+    return { ok: false, response: res, message: 'A API não retornou saldo disponível confiável; ordem não enviada.' };
+  }
+  return { ok: true, ...parsed, latencyMs: res.latencyMs, response: res };
+}
+
 /**
  * Consulta saldo autenticado com auto-detecção de ambiente (DEMO vs LIVE)
  */
@@ -368,21 +473,13 @@ export async function testBlofinAccount() {
     };
   }
 
-  // 1. Tenta no ambiente configurado (Demo ou Live)
-  let res = await blofinRequest('GET', '/api/v1/asset/balances?accountType=futures', null, cfg);
-  if (!res.ok) {
-    res = await blofinRequest('GET', '/api/v1/account/balance', null, cfg);
-  }
-  if (!res.ok) {
-    res = await blofinRequest('GET', '/api/v1/asset/balances', null, cfg);
-  }
+  let account = await getBlofinFuturesBalance(cfg);
 
-  // 2. Se falhou e estava configurado como DEMO, testa se a chave é da conta REAL (Live)
-  if (!res.ok && cfg.isDemo) {
+  // Detecta se a chave pertence ao ambiente oposto sem enviar ordens.
+  if (!account.ok && cfg.isDemo) {
     const liveCfg = { ...cfg, isDemo: false, mode: 'LIVE', apiUrl: LIVE_API_URL };
-    let liveRes = await blofinRequest('GET', '/api/v1/asset/balances?accountType=futures', null, liveCfg);
-    if (!liveRes.ok) liveRes = await blofinRequest('GET', '/api/v1/account/balance', null, liveCfg);
-    if (liveRes.ok) {
+    const liveAccount = await getBlofinFuturesBalance(liveCfg);
+    if (liveAccount.ok) {
       return {
         ok: false,
         configured: true,
@@ -392,12 +489,10 @@ export async function testBlofinAccount() {
     }
   }
 
-  // 3. Se falhou e estava configurado como LIVE, testa se a chave é da Sandbox DEMO
-  if (!res.ok && !cfg.isDemo) {
+  if (!account.ok && !cfg.isDemo) {
     const demoCfg = { ...cfg, isDemo: true, mode: 'DEMO', apiUrl: DEMO_API_URL };
-    let demoRes = await blofinRequest('GET', '/api/v1/asset/balances?accountType=futures', null, demoCfg);
-    if (!demoRes.ok) demoRes = await blofinRequest('GET', '/api/v1/account/balance', null, demoCfg);
-    if (demoRes.ok) {
+    const demoAccount = await getBlofinFuturesBalance(demoCfg);
+    if (demoAccount.ok) {
       return {
         ok: false,
         configured: true,
@@ -407,55 +502,35 @@ export async function testBlofinAccount() {
     }
   }
 
-  if (!res.ok) {
+  if (!account.ok) {
     return {
       ok: false,
       configured: true,
       mode: cfg.mode,
-      status: res.status,
-      code: res.code,
-      message: `Falha de autenticação Blofin (${cfg.mode}): ${res.msg || res.raw || 'erro desconhecido'}`
+      status: account.response?.status,
+      code: account.response?.code,
+      message: `Falha ao consultar saldo BloFin (${cfg.mode}): ${account.message}`
     };
   }
 
-  let balanceUsdt = 0;
-  let availableUsdt = 0;
-  let frozenUsdt = 0;
-
-  if (Array.isArray(res.data) && res.data.length > 0) {
-    const first = res.data[0];
-    if (first?.details && Array.isArray(first.details)) {
-      const usdt = first.details.find(d => String(d?.currency || '').toUpperCase() === 'USDT');
-      if (usdt) {
-        balanceUsdt = Number(usdt.equity || usdt.balance || 0);
-        availableUsdt = Number(usdt.available || usdt.availBal || usdt.equity || 0);
-        frozenUsdt = Number(usdt.frozen || usdt.frozenBal || 0);
-      } else {
-        balanceUsdt = Number(first.totalEquity || 0);
-        availableUsdt = Number(first.availableBalance || first.totalEquity || 0);
-      }
-    } else {
-      const usdt = res.data.find(b => String(b?.currency || '').toUpperCase() === 'USDT');
-      if (usdt) {
-        balanceUsdt = Number(usdt.balance || usdt.equity || 0);
-        availableUsdt = Number(usdt.available || usdt.availBal || 0);
-        frozenUsdt = Number(usdt.frozen || 0);
-      }
-    }
-  } else if (res.data && typeof res.data === 'object') {
-    balanceUsdt = Number(res.data.totalEquity || res.data.balance || 0);
-    availableUsdt = Number(res.data.availableBalance || res.data.available || res.data.totalEquity || 0);
-  }
+  const positions = await getBlofinPositions();
+  const marginUsedUsdt = positions.reduce(
+    (sum, position) => sum + Math.max(0, Number(position.initialMarginUsdt || 0)),
+    0
+  );
 
   return {
     ok: true,
     configured: true,
     mode: cfg.mode,
-    balanceUsdt,
-    availableUsdt,
-    frozenUsdt,
-    latencyMs: res.latencyMs,
-    message: `Conta BloFin ${cfg.mode} Autenticada com Sucesso! Saldo: ${availableUsdt.toFixed(2)} USDT`
+    balanceUsdt: account.balanceUsdt,
+    availableUsdt: account.availableUsdt,
+    frozenUsdt: account.frozenUsdt,
+    orderFrozenUsdt: account.orderFrozenUsdt,
+    marginUsedUsdt,
+    openPositions: positions.length,
+    latencyMs: account.latencyMs,
+    message: `Conta BloFin ${cfg.mode} autenticada. Disponível: ${account.availableUsdt.toFixed(2)} USDT`
   };
 }
 
@@ -471,21 +546,8 @@ export async function getBlofinPositions(instId = null) {
   if (!res.ok || !Array.isArray(res.data)) return [];
 
   return res.data
-    .filter(p => Number(p?.positions || p?.contracts || 0) !== 0)
-    .map(p => {
-      const qty = Number(p.positions || p.contracts || 0);
-      return {
-        instId: p.instId,
-        positionSide: p.positionSide || 'net',
-        side: qty > 0 ? 'LONG' : 'SHORT',
-        contracts: Math.abs(qty),
-        avgPrice: Number(p.averagePrice || p.avgPrice || p.openAvgPrice || 0),
-        markPrice: Number(p.markPrice || 0),
-        unrealizedPnl: Number(p.unrealizedPnl || p.upl || 0),
-        leverage: Number(p.leverage || cfg.leverage),
-        marginMode: p.marginMode || 'cross'
-      };
-    });
+    .map(p => normalizeBlofinPosition(p, cfg.leverage))
+    .filter(Boolean);
 }
 
 export const blofinExecutionHistory = [];
@@ -509,11 +571,29 @@ export async function executeBlofinOrder(signal, options = {}) {
     return { ok: false, reason: 'negociação de ações tokenizadas desativada em BLOFIN_STOCKS_ENABLED' };
   }
 
-  const currentPositions = await getBlofinPositions();
+  const positionsPath = '/api/v1/account/positions';
+  const positionsResponse = await blofinRequest('GET', positionsPath);
+  if (!positionsResponse.ok || !Array.isArray(positionsResponse.data)) {
+    return {
+      ok: false,
+      reason: 'não foi possível confirmar as posições atuais da BloFin; ordem não enviada para evitar ultrapassar o limite'
+    };
+  }
+  const currentPositions = positionsResponse.data
+    .map(p => normalizeBlofinPosition(p, cfg.leverage))
+    .filter(Boolean);
   if (currentPositions.length >= cfg.maxOpenPositions) {
     return {
       ok: false,
       reason: `limite máximo de posições (${currentPositions.length}/${cfg.maxOpenPositions}) atingido na BloFin`
+    };
+  }
+
+  const accountBalance = await getBlofinFuturesBalance(cfg);
+  if (!accountBalance.ok || !Number.isFinite(accountBalance.availableUsdt)) {
+    return {
+      ok: false,
+      reason: `saldo disponível não confirmado: ${accountBalance.message || 'consulta indisponível'}; ordem não enviada`
     };
   }
 
@@ -557,10 +637,53 @@ export async function executeBlofinOrder(signal, options = {}) {
 
   const lotSize = inst.lotSize > 0 ? inst.lotSize : 1;
   const minSize = inst.minSize > 0 ? inst.minSize : 1;
-  const contracts = Math.max(minSize, Math.round(rawContracts / lotSize) * lotSize);
+  let contracts = roundContractsDown(rawContracts, lotSize, minSize);
+
+  if (!(contracts > 0)) {
+    return {
+      ok: false,
+      instId,
+      reason: `notional-alvo gera ${rawContracts.toFixed(8)} contratos, abaixo do mínimo ${minSize} da BloFin`
+    };
+  }
+
+  const feeReserveRate = 0.0006;
+  const reserve = cfg.marginReserveUsdt;
+  const maxAffordableNotional =
+    Math.max(0, accountBalance.availableUsdt - reserve) /
+    (1 / appliedLeverage + feeReserveRate);
+  const maxAffordableContracts = roundContractsDown(
+    maxAffordableNotional / (entryPrice * contractVal),
+    lotSize,
+    minSize
+  );
+  const sizedDown = maxAffordableContracts > 0 && maxAffordableContracts < contracts;
+  if (maxAffordableContracts > 0) {
+    contracts = Math.min(contracts, maxAffordableContracts);
+  }
+
+  if (!(contracts > 0)) {
+    return {
+      ok: false,
+      instId,
+      reason: `saldo disponível ${accountBalance.availableUsdt.toFixed(2)} USDT não cobre nem o lote mínimo ${minSize} com reserva de ${reserve.toFixed(2)} USDT`
+    };
+  }
 
   const decimals = (lotSize.toString().split('.')[1] || '').length;
-  const formattedSize = decimals > 0 ? contracts.toFixed(decimals) : String(Math.round(contracts));
+  const formattedSize = decimals > 0 ? contracts.toFixed(decimals) : String(Math.floor(contracts));
+  const actualNotional = contracts * contractVal * entryPrice;
+  const requiredMargin = actualNotional / appliedLeverage;
+  const estimatedFeeReserve = actualNotional * feeReserveRate;
+  const requiredAvailable = requiredMargin + estimatedFeeReserve + reserve;
+
+  if (accountBalance.availableUsdt + 1e-9 < requiredAvailable) {
+    return {
+      ok: false,
+      instId,
+      reason: `saldo disponível ${accountBalance.availableUsdt.toFixed(2)} USDT abaixo do necessário ${requiredAvailable.toFixed(2)} USDT após ajuste por lote; ordem não enviada`
+    };
+  }
 
   try {
     await blofinRequest('POST', '/api/v1/account/set-leverage', {
@@ -574,61 +697,98 @@ export async function executeBlofinOrder(signal, options = {}) {
   const posMode = await getBlofinPositionMode();
   const isNetMode = posMode === 'net_mode';
   const detectedPosSide = isNetMode ? 'net' : (isLong ? 'long' : 'short');
-  const alternatePosSide = isNetMode ? (isLong ? 'long' : 'short') : 'net';
 
-  const attempts = [
-    // 1. Modo detectado (com TP/SL embutido)
-    { posSide: detectedPosSide, includeTpSl: true, label: `Modo detectado (${detectedPosSide}) com TP/SL` },
-    // 2. Modo detectado puro a mercado (sem TP/SL embutido para evitar rejeição por preço de gatilho)
-    { posSide: detectedPosSide, includeTpSl: false, label: `Modo detectado (${detectedPosSide}) a mercado direto` },
-    // 3. Modo alternativo (net vs long/short)
-    { posSide: alternatePosSide, includeTpSl: false, label: `Modo alternativo (${alternatePosSide}) a mercado` },
-    // 4. Modo alternativo com TP/SL
-    { posSide: alternatePosSide, includeTpSl: true, label: `Modo alternativo (${alternatePosSide}) com TP/SL` },
-    // 5. Sem positionSide (One-way puro)
-    { posSide: null, includeTpSl: false, label: 'Ordem a mercado sem positionSide' }
-  ];
+  const primaryPayload = {
+    instId,
+    marginMode: cfg.marginMode,
+    side: orderSide,
+    orderType: 'market',
+    size: formattedSize,
+    positionSide: detectedPosSide
+  };
+  if (takeProfit > 0) {
+    primaryPayload.tpTriggerPrice = String(takeProfit);
+    primaryPayload.tpOrderPrice = '-1';
+  }
+  if (stopLoss > 0) {
+    primaryPayload.slTriggerPrice = String(stopLoss);
+    primaryPayload.slOrderPrice = '-1';
+  }
 
-  let res = null;
+  let res = await blofinRequest('POST', '/api/v1/trade/order', primaryPayload);
   let finalPosSide = detectedPosSide;
-  let placedWithTpSl = false;
+  let placedWithTpSl = res.ok;
 
-  for (const att of attempts) {
-    const payload = {
+  const getErrorText = value => `${value?.code || ''} ${value?.msg || ''}`.toLowerCase();
+  const isAmbiguousResponse = value => {
+    const text = getErrorText(value);
+    return value?.code === 'NETWORK_ERROR' ||
+      !value?.status ||
+      Number(value?.status) >= 500 ||
+      /timeout|timed out|abort|network|socket|connection reset/.test(text);
+  };
+  const errorText = getErrorText(res);
+  const isAmbiguousOrderResult = isAmbiguousResponse(res);
+
+  // Nunca repete uma ordem quando a resposta é ambígua ou quando a corretora diz falta de margem.
+  const isMarginRejection =
+    /insufficient margin|margin insufficient|not enough margin|insufficient balance|available balance/.test(errorText);
+
+  if (!res.ok && !isAmbiguousOrderResult && !isMarginRejection) {
+    const isPositionModeError =
+      /positionside|position side|position mode|hedge mode|net mode/.test(errorText);
+    const isTpSlError =
+      /trigger price|tptriggerprice|sltriggerprice|take.?profit|stop.?loss|tpsl/.test(errorText);
+
+    if (isPositionModeError) {
+      const alternateSide = detectedPosSide === 'net'
+        ? (isLong ? 'long' : 'short')
+        : 'net';
+      const retryPayload = { ...primaryPayload, positionSide: alternateSide };
+      res = await blofinRequest('POST', '/api/v1/trade/order', retryPayload);
+      if (res.ok) {
+        finalPosSide = alternateSide;
+        placedWithTpSl = true;
+      }
+    } else if (isTpSlError) {
+      const { tpTriggerPrice, tpOrderPrice, slTriggerPrice, slOrderPrice, ...marketOnlyPayload } = primaryPayload;
+      res = await blofinRequest('POST', '/api/v1/trade/order', marketOnlyPayload);
+      if (res.ok) {
+        placedWithTpSl = false;
+      }
+    }
+  }
+
+  if (!res.ok && isAmbiguousResponse(res)) {
+    const uncertain = {
+      ok: false,
       instId,
-      marginMode: cfg.marginMode,
-      side: orderSide,
-      orderType: 'market',
-      size: formattedSize
+      mode: cfg.mode,
+      executionUncertain: true,
+      reason: 'resposta ambígua da API após envio da ordem; não houve retentativa para evitar duplicação. Confira /bpos e /bexecs antes de reenviar.'
     };
-
-    if (att.posSide) {
-      payload.positionSide = att.posSide;
-    }
-
-    if (att.includeTpSl) {
-      if (takeProfit > 0) {
-        payload.tpTriggerPrice = String(takeProfit);
-        payload.tpOrderPrice = '-1';
-      }
-      if (stopLoss > 0) {
-        payload.slTriggerPrice = String(stopLoss);
-        payload.slOrderPrice = '-1';
-      }
-    }
-
-    res = await blofinRequest('POST', '/api/v1/trade/order', payload);
-    const first = Array.isArray(res.data) ? res.data[0] : res.data;
-    const subCode = first?.sCode != null ? String(first.sCode) : null;
-    const isOrderAccepted = res.ok && (!subCode || subCode === '0' || subCode === '00000');
-
-    if (isOrderAccepted) {
-      res.ok = true;
-      finalPosSide = att.posSide || 'net';
-      placedWithTpSl = att.includeTpSl;
-      console.log(`[blofin] Ordem aceita com sucesso usando estratégia: ${att.label}`);
-      break;
-    }
+    const executionRecord = {
+      id: `BLF_UNCERTAIN_${Date.now()}`,
+      timestamp: Date.now(),
+      instId,
+      assetClass: isStock ? 'Stock' : 'Crypto',
+      side,
+      entryPrice,
+      stopLoss,
+      takeProfit,
+      contracts,
+      notionalUsdt: Number(actualNotional.toFixed(2)),
+      marginUsdt: requiredMargin,
+      leverage: appliedLeverage,
+      mode: cfg.mode,
+      score: Number(signal?.score || 0),
+      aiConfidence: Number(signal?.ai?.confidence || 0),
+      success: false,
+      error: uncertain.reason
+    };
+    blofinExecutionHistory.unshift(executionRecord);
+    if (blofinExecutionHistory.length > 50) blofinExecutionHistory.pop();
+    return uncertain;
   }
 
   // Se a ordem a mercado abriu mas sem TP/SL embutido, anexa TP/SL via endpoint dedicado /api/v1/trade/order-tpsl
@@ -664,8 +824,9 @@ export async function executeBlofinOrder(signal, options = {}) {
 
   const detailedError = res.ok ? null : extractBlofinError(res);
 
+  const orderData = Array.isArray(res.data) ? res.data[0] : res.data;
   const executionRecord = {
-    id: res.data?.[0]?.orderId || `BLF_${Date.now()}`,
+    id: orderData?.orderId || `BLF_${Date.now()}`,
     timestamp: Date.now(),
     instId,
     assetClass: isStock ? 'Stock' : 'Crypto',
@@ -674,8 +835,10 @@ export async function executeBlofinOrder(signal, options = {}) {
     stopLoss,
     takeProfit,
     contracts,
-    notionalUsdt: Number((contracts * contractVal * entryPrice).toFixed(2)),
-    marginUsdt: cfg.marginUsdt,
+    notionalUsdt: Number(actualNotional.toFixed(2)),
+    requestedNotionalUsdt: Number(notional.toFixed(2)),
+    marginUsdt: Number(requiredMargin.toFixed(4)),
+    sizedDown,
     leverage: appliedLeverage,
     mode: cfg.mode,
     score: Number(signal?.score || 0),
@@ -694,6 +857,9 @@ export async function executeBlofinOrder(signal, options = {}) {
     isStock,
     contracts,
     notional: executionRecord.notionalUsdt,
+    marginRequired: executionRecord.marginUsdt,
+    requestedNotional: executionRecord.requestedNotionalUsdt,
+    sizedDown: executionRecord.sizedDown,
     entryPrice,
     stopLoss,
     takeProfit,
@@ -721,14 +887,25 @@ export async function closeBlofinPosition(instId) {
     positionSide: posSide,
     side: closeSide,
     orderType: 'market',
-    size: String(pos.contracts)
+    size: String(pos.availableContracts > 0 ? pos.availableContracts : pos.contracts)
   };
+  if (pos.positionId) closePayload.positionId = String(pos.positionId);
 
   let res = await blofinRequest('POST', '/api/v1/trade/order', closePayload);
 
   if (!res.ok) {
-    closePayload.positionSide = closePayload.positionSide === 'net' ? (pos.side === 'LONG' ? 'long' : 'short') : 'net';
-    res = await blofinRequest('POST', '/api/v1/trade/order', closePayload);
+    const closeError = `${res?.code || ''} ${res?.msg || ''}`.toLowerCase();
+    const safeModeRetry =
+      res?.code !== 'NETWORK_ERROR' &&
+      Number(res?.status || 0) < 500 &&
+      !/insufficient margin|insufficient balance|timeout|network|socket/.test(closeError) &&
+      /positionside|position side|position mode|hedge mode|net mode/.test(closeError);
+    if (safeModeRetry) {
+      closePayload.positionSide = closePayload.positionSide === 'net'
+        ? (pos.side === 'LONG' ? 'long' : 'short')
+        : 'net';
+      res = await blofinRequest('POST', '/api/v1/trade/order', closePayload);
+    }
   }
 
   const detailedError = res.ok ? null : extractBlofinError(res);
