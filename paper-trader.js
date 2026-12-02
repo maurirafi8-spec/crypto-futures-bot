@@ -9,7 +9,8 @@ import {
   quickScalpNetAtReference,
   quickScalpRecoveryLevels,
   quickScalpTimeExitDecision,
-  quickScalpEconomicsGuard
+  quickScalpEconomicsGuard,
+  safeRewardRiskRatio
 } from './quick-scalp.js';
 import {
   eliteQuickScalpAssessment
@@ -651,6 +652,7 @@ function freshState() {
     paused: false,
     openPositions: [],
     closedTrades: [],
+    pendingBlofinPartialCloses: [],
     seenSignalKeys: [],
     lastOpenAt: {},
     day: {
@@ -679,6 +681,10 @@ function sanitizeState(raw) {
     closedTrades:
       Array.isArray(raw.closedTrades)
         ? raw.closedTrades
+        : [],
+    pendingBlofinPartialCloses:
+      Array.isArray(raw.pendingBlofinPartialCloses)
+        ? raw.pendingBlofinPartialCloses.slice(-100)
         : [],
     seenSignalKeys:
       Array.isArray(raw.seenSignalKeys)
@@ -731,7 +737,9 @@ export function registerStopUpdate(position) {
     dataSymbol: position.dataSymbol,
     side: position.side,
     newStop,
-    stage: position.stage
+    stage: position.stage,
+    blofinSyncStatus: position.blofinSyncStatus || 'PENDING_ENTRY',
+    blofinPositionId: position.blofinPositionId || null
   });
 }
 
@@ -3179,6 +3187,8 @@ export function maybeOpenPaperPosition(signal) {
         `paper_${Date.now()}_` +
         String(signal.symbol)
           .replace(/[^A-Z0-9]/gi, ''),
+      blofinSyncStatus: 'PENDING_ENTRY',
+      blofinPositionId: null,
       signalKey: key,
       symbol: signal.symbol,
       dataSymbol:
@@ -3352,7 +3362,7 @@ export function maybeOpenPaperPosition(signal) {
         useQuickScalp,
       quickScalpMode:
         useQuickScalp
-          ? 'ELITE_QUICK_V1_12_0'
+          ? 'ELITE_QUICK_V1_12_1'
           : null,
       quickScalpEliteQualified:
         Boolean(
@@ -3587,7 +3597,7 @@ export function maybeOpenPaperPosition(signal) {
           : cfg.quickScalpTargetNetPct;
 
       position.quickScalpRewardRisk =
-        Math.abs(position.quickScalpTargetNetUsdc / Math.max(1e-12, quick.stopNetUsdc));
+        safeRewardRiskRatio(position.quickScalpTargetNetUsdc, quick.stopNetUsdc);
 
       position.quickScalpBreakEvenPct =
         Math.abs(quick.stopNetUsdc) /
@@ -4166,6 +4176,16 @@ function partialMessage(position, leg, levelName) {
 }
 
 function closeRemainingAt(position, reference, outcome) {
+  if (position.quickScalpEnabled && position.quickScalpPartialTaken) {
+    const pending = (state.pendingBlofinPartialCloses || []).find(
+      item => String(item.paperPositionId) === String(position.id)
+    );
+    if (pending) {
+      pending.paperWillClose = true;
+      saveState();
+    }
+  }
+
   const leg =
     closeQty(
       position,
@@ -5051,7 +5071,35 @@ function updateOnePosition(position, snap) {
         position.stopCurrent,
         position.quickScalpStopReference
       );
-      registerStopUpdate(position);
+      // A ação de parcial fica persistida até a BloFin confirmar o fechamento.
+      // O clientOrderId é estável para impedir duplicação após reinício do processo.
+      const partialClientOrderId = `P${String(position.id || '')}`
+        .replace(/[^A-Za-z0-9]/g, '')
+        .slice(-31);
+      const finalCloseClientOrderId = `F${String(position.id || '')}`
+        .replace(/[^A-Za-z0-9]/g, '')
+        .slice(-31);
+      const pendingPartials = Array.isArray(state.pendingBlofinPartialCloses)
+        ? state.pendingBlofinPartialCloses
+        : (state.pendingBlofinPartialCloses = []);
+      if (!pendingPartials.some(item => item.paperPositionId === position.id)) {
+        pendingPartials.push({
+          paperPositionId: position.id,
+          symbol: position.symbol,
+          dataSymbol: position.dataSymbol,
+          side: position.side,
+          closePercent: pct,
+          stopLoss: Number(position.quickScalpStopReference),
+          clientOrderId: partialClientOrderId,
+          finalCloseClientOrderId,
+          blofinSyncStatus: position.blofinSyncStatus || 'PENDING_ENTRY',
+          blofinPositionId: position.blofinPositionId || null,
+          status: 'PENDING_CLOSE',
+          createdAt: Date.now(),
+          attempts: 0
+        });
+      }
+      saveState();
       return leg;
     };
 
@@ -5843,7 +5891,10 @@ export function updatePaperTrading(snapshots) {
   const events = [];
 
   if (!Array.isArray(snapshots)) {
-    return { events };
+    return {
+      events,
+      pendingPartialCloses: (state.pendingBlofinPartialCloses || []).map(item => ({ ...item }))
+    };
   }
 
   const bySymbol =
@@ -5882,6 +5933,7 @@ export function updatePaperTrading(snapshots) {
     events,
     closedPositions: closedToSync,
     updatedStops: stopsToSync,
+    pendingPartialCloses: (state.pendingBlofinPartialCloses || []).map(item => ({ ...item })),
     equity:
       currentEquity(),
     balance:
@@ -5889,6 +5941,52 @@ export function updatePaperTrading(snapshots) {
     openPositions:
       state.openPositions.length
   };
+}
+
+export function markPaperBlofinEntrySync(paperPositionId, status, details = {}) {
+  const id = String(paperPositionId || '');
+  const nextStatus = String(status || 'UNCERTAIN').toUpperCase();
+  const update = item => {
+    if (!item || String(item.id || item.paperPositionId || '') !== id) return;
+    item.blofinSyncStatus = nextStatus;
+    if (details.positionId !== undefined) item.blofinPositionId = details.positionId || null;
+    if (details.reason) item.blofinSyncReason = String(details.reason).slice(0, 300);
+  };
+  for (const position of state.openPositions || []) update(position);
+  for (const trade of state.closedTrades || []) update(trade);
+  for (const partial of state.pendingBlofinPartialCloses || []) {
+    if (String(partial.paperPositionId || '') !== id) continue;
+    partial.blofinSyncStatus = nextStatus;
+    if (details.positionId !== undefined) partial.blofinPositionId = details.positionId || null;
+    if (details.reason) partial.blofinSyncReason = String(details.reason).slice(0, 300);
+  }
+  saveState();
+  return true;
+}
+
+export function markPaperBlofinPartialSync(paperPositionId, status, details = {}) {
+  const id = String(paperPositionId || '');
+  const pending = Array.isArray(state.pendingBlofinPartialCloses)
+    ? state.pendingBlofinPartialCloses
+    : (state.pendingBlofinPartialCloses = []);
+  const index = pending.findIndex(item => String(item.paperPositionId) === id);
+  if (index < 0) return false;
+
+  const current = pending[index];
+  const nextStatus = String(status || 'PENDING_CLOSE').toUpperCase();
+  if (nextStatus === 'SYNCED' || nextStatus === 'NO_POSITION' || nextStatus === 'FAILED') {
+    pending.splice(index, 1);
+  } else {
+    pending[index] = {
+      ...current,
+      ...details,
+      status: nextStatus,
+      attempts: Number(current.attempts || 0) + 1,
+      lastAttemptAt: Date.now()
+    };
+  }
+  saveState();
+  return true;
 }
 
 function closedStats() {
@@ -6438,7 +6536,7 @@ export function paperPerformanceText() {
           t =>
             t?.quickScalpEnabled === true &&
             t?.quickScalpMode ===
-              'ELITE_QUICK_V1_12_0'
+              'ELITE_QUICK_V1_12_1'
         )
         .slice(0, 40)
     );
@@ -6450,7 +6548,7 @@ export function paperPerformanceText() {
           t =>
             t?.quickScalpEnabled === true &&
             t?.quickScalpMode !==
-              'ELITE_QUICK_V1_12_0'
+              'ELITE_QUICK_V1_12_1'
         )
         .slice(0, 40)
     );
@@ -6541,7 +6639,7 @@ export function paperPerformanceText() {
       ),
     '',
     '<b>Execução Quick</b>',
-    `• ELITE QUICK V1.12.0: ${eliteQuickMetrics.total} · ` +
+    `• ELITE QUICK V1.12.1: ${eliteQuickMetrics.total} · ` +
       `${eliteQuickMetrics.wins}W/${eliteQuickMetrics.losses}L · ` +
       `WR ${eliteQuickMetrics.winRate.toFixed(1)}% · PF ${fmtPf(eliteQuickMetrics.profitFactor)} · ` +
       `${fmtSigned(eliteQuickMetrics.pnl)} USDC · MFE +${eliteQuickMetrics.avgMfe.toFixed(2)}R / MAE -${eliteQuickMetrics.avgMae.toFixed(2)}R`,
@@ -6657,7 +6755,7 @@ export function paperStatusText() {
       : null;
 
   return [
-    '⚡ <b>PAPER TRADING — V1.12.0 PROFIT RECOVERY</b>',
+    '⚡ <b>PAPER TRADING — V1.12.1 PROFIT RECOVERY</b>',
     '',
     `Status: ${cfg.enabled ? '✅ ATIVO' : '⛔ DESATIVADO'} · ${state.paused ? '⏸ PAUSADO' : '▶️ RODANDO'}`,
     `💰 Banca inicial: ${state.startingBalance.toFixed(2)} USDC`,

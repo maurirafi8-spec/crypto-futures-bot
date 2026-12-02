@@ -1,12 +1,12 @@
 // ==============================================================
-// BLOFIN EXECUTOR V1.4 — MARGIN-AWARE + HEDGE-SAFE
+// BLOFIN EXECUTOR V1.5 — PARTIAL-SYNC + IDEMPOTENT + HEDGE-SAFE
 // Suporte nativo a Modo Demo (Sandbox) e Conta Real na BloFin
 // Suporta: Criptomoedas (BTC, ETH, SOL, SUI, etc.) e Ações (TSLA, NVDA, AAPL, etc.)
 // ==============================================================
 
 import crypto from 'node:crypto';
 
-export const BLOFIN_EXECUTOR_VERSION = 'V1.4 Margin-Aware + Hedge-Safe';
+export const BLOFIN_EXECUTOR_VERSION = 'V1.5 Partial-Sync + Idempotent + Hedge-Safe';
 
 const LIVE_API_URL = 'https://openapi.blofin.com';
 const DEMO_API_URL = 'https://demo-trading-openapi.blofin.com';
@@ -172,7 +172,8 @@ async function executeSingleRequest(method, pathWithQuery, body, cfg, useDirectB
     }
 
     const firstItem = Array.isArray(json?.data) ? json.data[0] : json?.data;
-    const subCode = firstItem?.sCode != null ? String(firstItem.sCode) : null;
+    const nestedCode = firstItem?.sCode ?? firstItem?.code;
+    const subCode = nestedCode != null ? String(nestedCode) : null;
     const subMsg = firstItem?.sMsg || firstItem?.msg || '';
 
     // No BloFin, a operação é sucesso se o código geral for 0 E o sub-código do item for 0 ou ausente
@@ -253,27 +254,33 @@ export function extractBlofinError(res) {
 }
 
 let cachedPositionMode = null;
+let cachedMultiPosition = null;
 let lastPositionModeFetch = 0;
 
-export async function getBlofinPositionMode() {
+export async function getBlofinPositionModeDetails() {
   const now = Date.now();
   if (cachedPositionMode && now - lastPositionModeFetch < 5 * 60 * 1000) {
-    return cachedPositionMode;
+    return { positionMode: cachedPositionMode, multiPosition: cachedMultiPosition === true };
   }
   const cfg = blofinConfig();
-  if (!cfg.hasCredentials) return 'long_short_mode';
+  if (!cfg.hasCredentials) return { positionMode: 'unknown', multiPosition: null };
   try {
     const res = await blofinRequest('GET', '/api/v1/account/position-mode');
     if (res.ok && res.data?.positionMode) {
       cachedPositionMode = res.data.positionMode;
+      cachedMultiPosition = String(res.data.multiPosition || 'false').toLowerCase() === 'true';
       lastPositionModeFetch = now;
-      console.log(`[blofin] Modo de Posição detectado da conta: ${cachedPositionMode}`);
-      return cachedPositionMode;
+      console.log(`[blofin] Modo de Posição detectado: ${cachedPositionMode} | Multi-Position: ${cachedMultiPosition}`);
+      return { positionMode: cachedPositionMode, multiPosition: cachedMultiPosition };
     }
   } catch (e) {
     console.warn('[blofin] Aviso ao consultar position-mode:', e?.message || e);
   }
-  return cachedPositionMode || 'long_short_mode';
+  return { positionMode: cachedPositionMode || 'unknown', multiPosition: cachedMultiPosition };
+}
+
+export async function getBlofinPositionMode() {
+  return (await getBlofinPositionModeDetails()).positionMode;
 }
 
 const instrumentsCache = new Map();
@@ -388,17 +395,21 @@ export function normalizeBlofinPosition(p, leverageFallback = 5) {
       : (qty >= 0 ? 'LONG' : 'SHORT');
 
   const contracts = Math.abs(qty);
-  const availablePositionsRaw = Number(p?.availablePositions);
+  const availablePositionsRaw = p?.availablePositions == null || p?.availablePositions === ''
+    ? NaN
+    : Number(p.availablePositions);
 
   return {
     instId: p.instId,
     positionId: p.positionId || null,
     positionSide: rawPositionSide,
+    attachTpsls: p.attachTpsls || null,
     side,
     contracts,
     availableContracts: Number.isFinite(availablePositionsRaw)
-      ? Math.max(0, availablePositionsRaw)
+      ? Math.max(0, Math.abs(availablePositionsRaw))
       : contracts,
+    availableContractsKnown: Number.isFinite(availablePositionsRaw),
     avgPrice: Number(p.averagePrice || p.avgPrice || p.openAvgPrice || 0),
     markPrice: Number(p.markPrice || 0),
     unrealizedPnl: Number(p.unrealizedPnl || p.upl || 0),
@@ -411,13 +422,22 @@ export function normalizeBlofinPosition(p, leverageFallback = 5) {
   };
 }
 
+function decimalPlaces(value) {
+  const text = String(Number(value)).toLowerCase();
+  if (!text.includes('e')) return (text.split('.')[1] || '').length;
+  const [mantissa, exponentText] = text.split('e');
+  const exponent = Number(exponentText || 0);
+  const fractionDigits = (mantissa.split('.')[1] || '').length;
+  return Math.max(0, fractionDigits - exponent);
+}
+
 export function roundContractsDown(rawContracts, lotSize, minSize) {
   const raw = Number(rawContracts);
   const lot = Number(lotSize) > 0 ? Number(lotSize) : 1;
   const minimum = Number(minSize) > 0 ? Number(minSize) : lot;
   if (!Number.isFinite(raw) || raw <= 0) return 0;
-  const precision = (String(lot).split('.')[1] || '').length;
-  const rounded = Math.floor((raw + 1e-12) / lot) * lot;
+  const precision = decimalPlaces(lot);
+  const rounded = Math.floor((raw + lot * 1e-10) / lot) * lot;
   const normalized = Number(rounded.toFixed(Math.min(12, precision + 2)));
   return normalized >= minimum ? normalized : 0;
 }
@@ -534,20 +554,29 @@ export async function testBlofinAccount() {
   };
 }
 
-export async function getBlofinPositions(instId = null) {
+async function fetchNormalizedBlofinPositions(instId = null) {
   const cfg = blofinConfig();
-  if (!cfg.hasCredentials) return [];
+  if (!cfg.hasCredentials) {
+    return { ok: false, positions: [], reason: 'credenciais BloFin não configuradas' };
+  }
 
   const path = instId
     ? `/api/v1/account/positions?instId=${encodeURIComponent(instId)}`
     : '/api/v1/account/positions';
-
   const res = await blofinRequest('GET', path);
-  if (!res.ok || !Array.isArray(res.data)) return [];
+  if (!res.ok || !Array.isArray(res.data)) {
+    return { ok: false, positions: [], reason: extractBlofinError(res), response: res };
+  }
 
-  return res.data
-    .map(p => normalizeBlofinPosition(p, cfg.leverage))
-    .filter(Boolean);
+  return {
+    ok: true,
+    positions: res.data.map(p => normalizeBlofinPosition(p, cfg.leverage)).filter(Boolean)
+  };
+}
+
+export async function getBlofinPositions(instId = null) {
+  const result = await fetchNormalizedBlofinPositions(instId);
+  return result.ok ? result.positions : [];
 }
 
 export const blofinExecutionHistory = [];
@@ -582,6 +611,33 @@ export async function executeBlofinOrder(signal, options = {}) {
   const currentPositions = positionsResponse.data
     .map(p => normalizeBlofinPosition(p, cfg.leverage))
     .filter(Boolean);
+  const side = String(signal?.side || '').toUpperCase();
+  if (!['LONG', 'SHORT'].includes(side)) {
+    return { ok: false, reason: 'lado da ordem inválido; use LONG ou SHORT' };
+  }
+  const positionModeDetails = await getBlofinPositionModeDetails();
+  const posMode = positionModeDetails.positionMode;
+  const multiPosition = positionModeDetails.multiPosition;
+  if (!['net_mode', 'long_short_mode'].includes(posMode) || multiPosition == null) {
+    return {
+      ok: false,
+      instId,
+      reason: 'não foi possível confirmar o modo de posição da BloFin; ordem não enviada para evitar misturar LONG/SHORT'
+    };
+  }
+  const sameInstrumentPositions = currentPositions.filter(p => p.instId === instId);
+  const conflictingPosition = posMode === 'net_mode'
+    ? sameInstrumentPositions.length > 0
+    : sameInstrumentPositions.some(p => p.side === side);
+  if (conflictingPosition) {
+    return {
+      ok: false,
+      instId,
+      reason: posMode === 'net_mode'
+        ? `já existe posição aberta em ${instId} no modo NET; não vou misturar a ordem do bot com posição preexistente`
+        : `já existe posição ${side} aberta em ${instId}; não vou misturar a execução do bot com posição preexistente`
+    };
+  }
   if (currentPositions.length >= cfg.maxOpenPositions) {
     return {
       ok: false,
@@ -618,7 +674,6 @@ export async function executeBlofinOrder(signal, options = {}) {
     maxLeverage: isStock ? 20 : 50
   };
 
-  const side = String(signal?.side || '').toUpperCase();
   const isLong = side === 'LONG';
   const orderSide = isLong ? 'buy' : 'sell';
 
@@ -694,7 +749,6 @@ export async function executeBlofinOrder(signal, options = {}) {
     });
   } catch {}
 
-  const posMode = await getBlofinPositionMode();
   const isNetMode = posMode === 'net_mode';
   const detectedPosSide = isNetMode ? 'net' : (isLong ? 'long' : 'short');
 
@@ -718,6 +772,9 @@ export async function executeBlofinOrder(signal, options = {}) {
   let res = await blofinRequest('POST', '/api/v1/trade/order', primaryPayload);
   let finalPosSide = detectedPosSide;
   let placedWithTpSl = res.ok;
+  let protectionConfirmed = Boolean(res.ok && stopLoss > 0);
+  let linkedPosition = null;
+  let orderData = Array.isArray(res.data) ? res.data[0] : res.data;
 
   const getErrorText = value => `${value?.code || ''} ${value?.msg || ''}`.toLowerCase();
   const isAmbiguousResponse = value => {
@@ -791,7 +848,24 @@ export async function executeBlofinOrder(signal, options = {}) {
     return uncertain;
   }
 
-  // Se a ordem a mercado abriu mas sem TP/SL embutido, anexa TP/SL via endpoint dedicado /api/v1/trade/order-tpsl
+  // Resolve a posição recém-aberta antes de anexar/alterar proteção (necessário no Multi-Position).
+  orderData = Array.isArray(res.data) ? res.data[0] : res.data;
+  if (res.ok) {
+    const afterOpen = await fetchNormalizedBlofinPositions(instId);
+    if (afterOpen.ok) {
+      const sameSide = afterOpen.positions.filter(p => p.side === side);
+      if (sameSide.length === 1) linkedPosition = sameSide[0];
+    }
+    if (!linkedPosition) {
+      const secondRead = await fetchNormalizedBlofinPositions(instId);
+      if (secondRead.ok) {
+        const sameSide = secondRead.positions.filter(p => p.side === side);
+        if (sameSide.length === 1) linkedPosition = sameSide[0];
+      }
+    }
+  }
+
+  // Se a ordem a mercado abriu mas sem TP/SL embutido, anexa TP/SL via endpoint dedicado.
   if (res.ok && !placedWithTpSl && (takeProfit > 0 || stopLoss > 0)) {
     try {
       const tpslPayload = {
@@ -800,6 +874,13 @@ export async function executeBlofinOrder(signal, options = {}) {
         side: isLong ? 'sell' : 'buy', // Lado de encerramento da posição
         size: '-1' // Protege a posição inteira
       };
+      const tpslPositionId = linkedPosition?.positionId || orderData?.positionId || null;
+      if (multiPosition && !tpslPositionId) {
+        throw new Error('Multi-Position ativo, mas a posição recém-aberta ainda não retornou positionId; proteção não enviada.');
+      }
+      if (tpslPositionId) tpslPayload.positionId = String(tpslPositionId);
+      if (isNetMode) tpslPayload.reduceOnly = 'true';
+      tpslPayload.clientOrderId = stableRequestId('P', `${orderData?.orderId || Date.now()}:${instId}:protect`);
       if (finalPosSide) {
         tpslPayload.positionSide = finalPosSide;
       }
@@ -812,7 +893,8 @@ export async function executeBlofinOrder(signal, options = {}) {
         tpslPayload.slOrderPrice = '-1';
       }
       const tpslRes = await blofinRequest('POST', '/api/v1/trade/order-tpsl', tpslPayload);
-      if (tpslRes.ok) {
+      if (responseBusinessOk(tpslRes) && stopLoss > 0) {
+        protectionConfirmed = true;
         console.log(`[blofin] TP/SL anexado com sucesso via order-tpsl para ${instId} (TP: ${takeProfit}, SL: ${stopLoss})`);
       } else {
         console.warn('[blofin] order-tpsl aviso:', extractBlofinError(tpslRes));
@@ -822,9 +904,29 @@ export async function executeBlofinOrder(signal, options = {}) {
     }
   }
 
-  const detailedError = res.ok ? null : extractBlofinError(res);
+  // Não mantém posição nova sem stop confirmado. Se a proteção falhou, tenta zerar a posição.
+  if (res.ok && stopLoss > 0 && !protectionConfirmed) {
+    const emergencyClose = await closeBlofinPosition(instId, {
+      side,
+      positionId: linkedPosition?.positionId || orderData?.positionId || null,
+      clientOrderId: stableRequestId('E', `${orderData?.orderId || Date.now()}:${instId}:${side}`)
+    });
+    const emergencyClosed = Boolean(emergencyClose.ok);
+    const reason = `BloFin aceitou a entrada, mas não confirmou o stop loss. ${emergencyClosed ? 'A posição foi encerrada por segurança.' : `Não consegui confirmar o encerramento: ${emergencyClose.reason || emergencyClose.error || 'resultado incerto'}. Confira /bpos imediatamente.`}`;
+    return {
+      ok: false,
+      instId,
+      mode: cfg.mode,
+      emergencyClosed,
+      executionUncertain: !emergencyClosed,
+      positionLinkPending: !linkedPosition,
+      reason
+    };
+  }
 
-  const orderData = Array.isArray(res.data) ? res.data[0] : res.data;
+  const detailedError = responseBusinessOk(res) ? null : extractBlofinError(res);
+
+  const positionLinked = Boolean(linkedPosition);
   const executionRecord = {
     id: orderData?.orderId || `BLF_${Date.now()}`,
     timestamp: Date.now(),
@@ -835,6 +937,9 @@ export async function executeBlofinOrder(signal, options = {}) {
     stopLoss,
     takeProfit,
     contracts,
+    positionId: linkedPosition?.positionId || orderData?.positionId || null,
+    positionLinked,
+    protectionConfirmed,
     notionalUsdt: Number(actualNotional.toFixed(2)),
     requestedNotionalUsdt: Number(notional.toFixed(2)),
     marginUsdt: Number(requiredMargin.toFixed(4)),
@@ -843,7 +948,7 @@ export async function executeBlofinOrder(signal, options = {}) {
     mode: cfg.mode,
     score: Number(signal?.score || 0),
     aiConfidence: Number(signal?.ai?.confidence || 0),
-    success: res.ok,
+    success: responseBusinessOk(res),
     error: detailedError
   };
 
@@ -851,11 +956,14 @@ export async function executeBlofinOrder(signal, options = {}) {
   if (blofinExecutionHistory.length > 50) blofinExecutionHistory.pop();
 
   return {
-    ok: res.ok,
+    ok: responseBusinessOk(res),
     instId,
     mode: cfg.mode,
     isStock,
     contracts,
+    positionId: executionRecord.positionId,
+    positionLinked: executionRecord.positionLinked,
+    protectionConfirmed: executionRecord.protectionConfirmed,
     notional: executionRecord.notionalUsdt,
     marginRequired: executionRecord.marginUsdt,
     requestedNotional: executionRecord.requestedNotionalUsdt,
@@ -865,105 +973,529 @@ export async function executeBlofinOrder(signal, options = {}) {
     takeProfit,
     response: res.data,
     error: detailedError,
-    reason: detailedError
+    reason: detailedError,
+    positionLinkPending: responseBusinessOk(res) && !positionLinked
   };
 }
 
-export async function closeBlofinPosition(instId) {
-  const cfg = blofinConfig();
-  const positions = await getBlofinPositions(instId);
-  const pos = positions.find(p => p.instId === instId);
+function matchingBlofinPositions(positions, instId, side = null, positionId = null) {
+  let matches = (Array.isArray(positions) ? positions : []).filter(p => p.instId === instId);
+  if (side) matches = matches.filter(p => p.side === String(side).toUpperCase());
+  if (positionId) matches = matches.filter(p => String(p.positionId || '') === String(positionId));
+  return matches;
+}
 
-  if (!pos || pos.contracts <= 0) {
-    return { ok: false, mode: cfg.mode, reason: `nenhuma posição aberta para ${instId}` };
+export function selectBlofinPosition(positions, { instId = null, side = null, positionId = null } = {}) {
+  const matches = matchingBlofinPositions(positions, instId || positions?.[0]?.instId, side, positionId);
+  if (!matches.length) return { ok: false, reason: 'no_position', position: null };
+  if (matches.length > 1) return { ok: false, reason: 'ambiguous_position', position: null, matches: matches.length };
+  return { ok: true, position: matches[0] };
+}
+
+export function partialContractsForPosition(position, closePercent = 50, instrument = {}) {
+  const pct = Math.max(1, Math.min(99, Number(closePercent) || 50));
+  const total = Math.max(0, Number(position?.contracts || 0));
+  const available = position?.availableContractsKnown
+    ? Math.max(0, Number(position.availableContracts || 0))
+    : Number(position?.availableContracts) > 0
+      ? Number(position.availableContracts)
+      : total;
+  const target = total * pct / 100;
+  const lotSize = Number(instrument?.lotSize) > 0 ? Number(instrument.lotSize) : 1;
+  const minSize = Number(instrument?.minSize) > 0 ? Number(instrument.minSize) : lotSize;
+  // Não reduz a percentagem pretendida para caber na quantidade disponível.
+  if (!(target > 0) || available + lotSize * 1e-9 < target) return 0;
+  return roundContractsDown(target, lotSize, minSize);
+}
+
+function formatContractSize(contracts, lotSize) {
+  const decimals = decimalPlaces(lotSize || 1);
+  return decimals > 0 ? Number(contracts).toFixed(decimals) : String(Math.floor(contracts));
+}
+
+function responseItem(res) {
+  return Array.isArray(res?.data) ? res.data[0] : (res?.data || null);
+}
+
+function responseBusinessOk(res) {
+  if (!res?.ok) return false;
+  const item = responseItem(res);
+  const code = item?.code ?? item?.sCode;
+  return code == null || String(code) === '0' || String(code) === '00000';
+}
+
+function orderFillSummary(order) {
+  if (!order || typeof order !== 'object') return null;
+  const filled = Number(order.filledSize ?? order.filled_amount ?? order.filledAmount ?? 0);
+  const size = Number(order.size || 0);
+  const state = String(order.state || '').toLowerCase();
+  if (filled > 0 || state === 'filled' || state === 'partially_canceled') {
+    return {
+      filledContracts: filled > 0 ? filled : size,
+      orderId: order.orderId || null,
+      positionId: order.positionId || null,
+      state
+    };
   }
+  if (['live', 'partially_filled', 'effective'].includes(state)) {
+    return { pending: true, filledContracts: Math.max(0, filled), orderId: order.orderId || null, positionId: order.positionId || null, state };
+  }
+  return { rejected: true, filledContracts: 0, orderId: order.orderId || null, state };
+}
 
-  const closeSide = pos.side === 'LONG' ? 'sell' : 'buy';
-  const posSide = pos.positionSide || (pos.side === 'LONG' ? 'long' : 'short');
+async function findOrderByClientId(instId, clientOrderId) {
+  const path = `/api/v1/trade/order-detail?instId=${encodeURIComponent(instId)}&clientOrderId=${encodeURIComponent(clientOrderId)}`;
+  const res = await blofinRequest('GET', path);
+  const order = responseItem(res);
+  if (res.ok && order && (order.orderId || order.clientOrderId)) {
+    return { ok: true, order, summary: orderFillSummary(order), response: res };
+  }
+  const message = String(res?.msg || '').toLowerCase();
+  const isNotFound = /not found|does not exist|no order|order not exist|order does not exist/.test(message) ||
+    [404, 410].includes(Number(res?.status));
+  if (isNotFound || (res.ok && !order)) return { ok: true, order: null, summary: null, response: res };
+  return { ok: false, order: null, summary: null, response: res, reason: extractBlofinError(res) };
+}
 
-  const closePayload = {
-    instId,
-    marginMode: pos.marginMode || 'cross',
-    positionSide: posSide,
-    side: closeSide,
-    orderType: 'market',
-    size: String(pos.availableContracts > 0 ? pos.availableContracts : pos.contracts)
-  };
-  if (pos.positionId) closePayload.positionId = String(pos.positionId);
+export async function closeBlofinPosition(instId, {
+  side = null,
+  positionId = null,
+  clientOrderId = null,
+  attempts = 0
+} = {}) {
+  const cfg = blofinConfig();
+  if (!cfg.enabled || !cfg.hasCredentials) {
+    return { ok: false, mode: cfg.mode, reason: 'executor BloFin desabilitado ou sem credenciais' };
+  }
+  const clientId = String(clientOrderId || `X${crypto.randomUUID().replace(/-/g, '')}`)
+    .replace(/[^A-Za-z0-9]/g, '')
+    .slice(0, 32);
 
-  let res = await blofinRequest('POST', '/api/v1/trade/order', closePayload);
-
-  if (!res.ok) {
-    const closeError = `${res?.code || ''} ${res?.msg || ''}`.toLowerCase();
-    const safeModeRetry =
-      res?.code !== 'NETWORK_ERROR' &&
-      Number(res?.status || 0) < 500 &&
-      !/insufficient margin|insufficient balance|timeout|network|socket/.test(closeError) &&
-      /positionside|position side|position mode|hedge mode|net mode/.test(closeError);
-    if (safeModeRetry) {
-      closePayload.positionSide = closePayload.positionSide === 'net'
-        ? (pos.side === 'LONG' ? 'long' : 'short')
-        : 'net';
-      res = await blofinRequest('POST', '/api/v1/trade/order', closePayload);
+  if (Number(attempts || 0) > 0) {
+    const prior = await findOrderByClientId(instId, clientId);
+    if (!prior.ok) {
+      return { ok: false, mode: cfg.mode, retryable: true, executionUncertain: true, reason: `não foi possível reconciliar o fechamento: ${prior.reason}` };
+    }
+    if (prior.order) {
+      if (prior.summary?.filledContracts > 0) {
+        return {
+          ok: true,
+          mode: cfg.mode,
+          alreadyExecuted: true,
+          instId,
+          positionId: prior.summary.positionId || positionId || null,
+          orderId: prior.summary.orderId,
+          contracts: prior.summary.filledContracts
+        };
+      }
+      if (prior.summary?.pending) {
+        return { ok: false, mode: cfg.mode, retryable: true, executionUncertain: true, reason: `fechamento ${clientId} ainda está ${prior.summary.state}` };
+      }
+      return { ok: false, mode: cfg.mode, retryable: false, reason: `fechamento ${clientId} já terminou sem execução; não será reenviado` };
     }
   }
 
-  const detailedError = res.ok ? null : extractBlofinError(res);
+  const fetched = await fetchNormalizedBlofinPositions(instId);
+  if (!fetched.ok) {
+    return { ok: false, mode: cfg.mode, retryable: true, reason: `não foi possível confirmar a posição: ${fetched.reason}` };
+  }
+  const selected = selectBlofinPosition(fetched.positions, { instId, side, positionId });
+  if (!selected.ok) {
+    return {
+      ok: false,
+      mode: cfg.mode,
+      noPosition: selected.reason === 'no_position',
+      reason: selected.reason === 'ambiguous_position'
+        ? `mais de uma posição ${side || ''} em ${instId}; informe positionId para não fechar a posição errada`
+        : `nenhuma posição aberta para ${instId}${side ? ` ${side}` : ''}`
+    };
+  }
+
+  const pos = selected.position;
+  const positionSide = pos.positionSide || (pos.side === 'LONG' ? 'long' : 'short');
+  const closePayload = {
+    instId,
+    marginMode: pos.marginMode || cfg.marginMode,
+    positionSide,
+    clientOrderId: clientId
+  };
+  if (pos.positionId) closePayload.positionId = String(pos.positionId);
+
+  const res = await blofinRequest('POST', '/api/v1/trade/close-position', closePayload);
+  if (responseBusinessOk(res)) {
+    return {
+      ok: true,
+      mode: cfg.mode,
+      instId,
+      positionId: pos.positionId || null,
+      positionSide,
+      clientOrderId: clientId,
+      response: res.data
+    };
+  }
+
+  const errorText = `${res?.code || ''} ${res?.msg || ''}`.toLowerCase();
+  const ambiguous = res?.code === 'NETWORK_ERROR' || !res?.status || Number(res?.status) >= 500 ||
+    /timeout|timed out|network|socket|connection reset|duplicate|already exist/.test(errorText);
+  if (ambiguous) {
+    const after = await findOrderByClientId(instId, clientId);
+    if (after.ok && after.summary?.filledContracts > 0) {
+      return {
+        ok: true,
+        mode: cfg.mode,
+        alreadyExecuted: true,
+        instId,
+        positionId: after.summary.positionId || pos.positionId || null,
+        clientOrderId: clientId,
+        orderId: after.summary.orderId
+      };
+    }
+    return {
+      ok: false,
+      mode: cfg.mode,
+      retryable: true,
+      executionUncertain: true,
+      positionId: pos.positionId || null,
+      clientOrderId: clientId,
+      reason: `resposta ambígua no fechamento (${extractBlofinError(res)}); será reconciliado pelo mesmo clientOrderId`
+    };
+  }
 
   return {
-    ok: res.ok,
+    ok: false,
     mode: cfg.mode,
-    instId,
-    contracts: pos.contracts,
-    side: closeSide,
-    response: res.data,
-    error: detailedError,
-    reason: detailedError
+    positionId: pos.positionId || null,
+    clientOrderId: clientId,
+    reason: extractBlofinError(res)
   };
 }
 
-export async function updateBlofinTpSl(instId, { takeProfit = 0, stopLoss = 0, side = 'LONG' } = {}) {
+/**
+ * Fecha uma fração da posição BloFin. Usa clientOrderId estável e consulta
+ * order-detail antes de enviar/repetir, evitando duplicar a parcial após restart.
+ */
+export async function closeBlofinPositionPartial(instId, {
+  side = 'LONG',
+  closePercent = 50,
+  clientOrderId,
+  positionId = null,
+  attempts = 0
+} = {}) {
+  const cfg = blofinConfig();
+  if (!cfg.enabled || !cfg.hasCredentials) {
+    return { ok: false, retryable: true, reason: 'executor BloFin desabilitado ou sem credenciais' };
+  }
+  const clientId = String(clientOrderId || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 32);
+  if (!clientId) return { ok: false, retryable: false, reason: 'clientOrderId estável é obrigatório para parcial segura' };
+
+  // Na primeira tentativa, envia com ID único. Em qualquer retry, consulta antes;
+  // se o processo cair após o envio, o mesmo clientOrderId impede uma segunda execução.
+  if (Number(attempts || 0) > 0) {
+    const prior = await findOrderByClientId(instId, clientId);
+    if (!prior.ok) {
+      return { ok: false, retryable: true, executionUncertain: true, reason: `não foi possível reconciliar a ordem parcial: ${prior.reason}` };
+    }
+    if (prior.order) {
+      if (prior.summary?.filledContracts > 0) {
+        return {
+          ok: true,
+          alreadyExecuted: true,
+          contractsClosed: prior.summary.filledContracts,
+          orderId: prior.summary.orderId,
+          positionId: prior.summary.positionId || positionId || null,
+          state: prior.summary.state
+        };
+      }
+      if (prior.summary?.pending) {
+        return {
+          ok: false,
+          retryable: true,
+          executionUncertain: true,
+          reason: `ordem parcial ${prior.summary.orderId || clientId} ainda está ${prior.summary.state}; aguardando confirmação`
+        };
+      }
+      return {
+        ok: false,
+        retryable: false,
+        reason: `a BloFin já registrou ${clientId}, mas a ordem terminou sem execução (${prior.summary?.state || 'sem status'}); não será reenviada`
+      };
+    }
+  }
+
+  const fetched = await fetchNormalizedBlofinPositions(instId);
+  if (!fetched.ok) {
+    return { ok: false, retryable: true, reason: `consulta de posição falhou: ${fetched.reason}` };
+  }
+  const selected = selectBlofinPosition(fetched.positions, { instId, side, positionId });
+  if (!selected.ok) {
+    return {
+      ok: false,
+      noPosition: selected.reason === 'no_position',
+      retryable: selected.reason !== 'ambiguous_position',
+      reason: selected.reason === 'ambiguous_position'
+        ? `mais de uma posição ${side} em ${instId}; não vou escolher uma posição aleatória`
+        : `nenhuma posição BloFin ${side} aberta em ${instId}`
+    };
+  }
+  const pos = selected.position;
+
+  await refreshBlofinInstruments();
+  const instrument = instrumentsCache.get(instId) || { lotSize: 1, minSize: 1 };
+  const contractsToClose = partialContractsForPosition(pos, closePercent, instrument);
+  if (!(contractsToClose > 0)) {
+    const targetContracts = Number(pos.contracts || 0) * Math.max(1, Math.min(99, Number(closePercent) || 50)) / 100;
+    const availableContracts = pos.availableContractsKnown
+      ? Number(pos.availableContracts || 0)
+      : Number(pos.availableContracts || pos.contracts || 0);
+    const reason = availableContracts + 1e-12 < targetContracts
+      ? `quantidade disponível (${availableContracts}) é menor que os ${targetContracts} contratos necessários para fechar ${closePercent || 50}% da posição; parcial não enviada`
+      : `parcial calculada abaixo do lote mínimo ${instrument.minSize || instrument.lotSize || 1}; parcial não enviada`;
+    return { ok: false, retryable: false, reason };
+  }
+
+  const positionSide = pos.positionSide || (pos.side === 'LONG' ? 'long' : 'short');
+  const payload = {
+    instId,
+    marginMode: pos.marginMode || cfg.marginMode,
+    positionSide,
+    side: pos.side === 'LONG' ? 'sell' : 'buy',
+    orderType: 'market',
+    size: formatContractSize(contractsToClose, instrument.lotSize || 1),
+    clientOrderId: clientId
+  };
+  if (pos.positionId) payload.positionId = String(pos.positionId);
+  if (positionSide === 'net') payload.reduceOnly = 'true';
+
+  const res = await blofinRequest('POST', '/api/v1/trade/order', payload);
+  if (responseBusinessOk(res)) {
+    const item = responseItem(res);
+    return {
+      ok: true,
+      instId,
+      side: pos.side,
+      positionSide,
+      positionId: pos.positionId || item?.positionId || null,
+      contractsBefore: pos.contracts,
+      contractsClosed: contractsToClose,
+      contractsRemainingEstimate: Math.max(0, pos.contracts - contractsToClose),
+      orderId: item?.orderId || null,
+      clientOrderId: clientId,
+      response: res.data
+    };
+  }
+
+  const errorText = `${res?.code || ''} ${res?.msg || ''}`.toLowerCase();
+  const ambiguous = res?.code === 'NETWORK_ERROR' || !res?.status || Number(res?.status) >= 500 ||
+    /timeout|timed out|network|socket|connection reset|duplicate|already exist/.test(errorText);
+  if (ambiguous) {
+    const after = await findOrderByClientId(instId, clientId);
+    if (after.ok && after.summary?.filledContracts > 0) {
+      return {
+        ok: true,
+        alreadyExecuted: true,
+        instId,
+        side: pos.side,
+        positionSide,
+        positionId: after.summary.positionId || pos.positionId || null,
+        contractsBefore: pos.contracts,
+        contractsClosed: after.summary.filledContracts,
+        orderId: after.summary.orderId,
+        clientOrderId: clientId,
+        response: after.order
+      };
+    }
+    return {
+      ok: false,
+      retryable: true,
+      executionUncertain: true,
+      instId,
+      positionId: pos.positionId || null,
+      clientOrderId: clientId,
+      reason: `resposta ambígua da parcial (${extractBlofinError(res)}); a mesma clientOrderId será reconciliada antes de qualquer nova ordem`
+    };
+  }
+
+  return {
+    ok: false,
+    retryable: false,
+    instId,
+    positionId: pos.positionId || null,
+    clientOrderId: clientId,
+    reason: extractBlofinError(res)
+  };
+}
+
+function stableRequestId(prefix, value) {
+  return `${prefix}${crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 30)}`.slice(0, 32);
+}
+
+export async function updateBlofinTpSl(instId, {
+  takeProfit = 0,
+  stopLoss = 0,
+  side = 'LONG',
+  positionId = null
+} = {}) {
   const cfg = blofinConfig();
   if (!cfg.enabled || !cfg.hasCredentials) {
     return { ok: false, reason: 'executor BloFin desabilitado ou sem credenciais' };
   }
 
-  const isLong = String(side || '').toUpperCase() === 'LONG';
+  const fetched = await fetchNormalizedBlofinPositions(instId);
+  if (!fetched.ok) return { ok: false, retryable: true, reason: `consulta de posição falhou: ${fetched.reason}` };
+  const selected = selectBlofinPosition(fetched.positions, { instId, side, positionId });
+  if (!selected.ok) {
+    return {
+      ok: false,
+      noPosition: selected.reason === 'no_position',
+      reason: selected.reason === 'ambiguous_position'
+        ? `mais de uma posição ${side} em ${instId}; informe positionId para atualizar o stop com segurança`
+        : `nenhuma posição ${side} aberta em ${instId}`
+    };
+  }
+  const pos = selected.position;
+  const isLong = pos.side === 'LONG';
   const closeSide = isLong ? 'sell' : 'buy';
-  const posMode = await getBlofinPositionMode();
-  const isNetMode = posMode === 'net_mode';
-  const positionSide = isNetMode ? 'net' : (isLong ? 'long' : 'short');
+  const positionSide = pos.positionSide || (isLong ? 'long' : 'short');
+  const effectivePositionId = positionId || pos.positionId || null;
 
-  const payload = {
-    instId,
-    marginMode: cfg.marginMode,
-    side: closeSide,
-    positionSide,
-    size: '-1' // Protege a posição inteira
+  const pendingPath = `/api/v1/trade/orders-tpsl-pending?instId=${encodeURIComponent(instId)}`;
+  const algoPath = `/api/v1/trade/orders-algo-pending?instId=${encodeURIComponent(instId)}&orderType=trigger`;
+  const [pendingRes, algoRes] = await Promise.all([
+    blofinRequest('GET', pendingPath),
+    blofinRequest('GET', algoPath)
+  ]);
+  if (!pendingRes.ok || !Array.isArray(pendingRes.data)) {
+    return { ok: false, retryable: true, reason: `não foi possível localizar TP/SL standalone ativo: ${extractBlofinError(pendingRes)}` };
+  }
+  if (!algoRes.ok || !Array.isArray(algoRes.data)) {
+    return { ok: false, retryable: true, reason: `não foi possível localizar TP/SL anexado ativo: ${extractBlofinError(algoRes)}` };
+  }
+
+  const matchesPosition = order => {
+    const sameSide = String(order?.positionSide || 'net').toLowerCase() === String(positionSide).toLowerCase();
+    const sameOrderSide = String(order?.side || '').toLowerCase() === closeSide;
+    const samePosition = effectivePositionId
+      ? String(order?.positionId || '') === String(effectivePositionId)
+      : !order?.positionId;
+    return sameSide && sameOrderSide && samePosition && String(order?.state || 'live').toLowerCase() === 'live';
   };
 
+  const activeTpslOrders = pendingRes.data.filter(matchesPosition);
+  const activeAlgoOrders = algoRes.data.filter(order =>
+    matchesPosition(order) && String(order?.orderType || 'trigger').toLowerCase() === 'trigger'
+  );
+  const amendResults = [];
+
+  // Entradas com TP/SL anexado ao order usam amend-algo (não amend-tpsl).
+  for (const order of activeAlgoOrders) {
+    if (!order.algoId) {
+      amendResults.push({ ok: false, reason: 'ordem algo ativa sem algoId' });
+      continue;
+    }
+    const attachedRaw = Array.isArray(order.attachAlgoOrders)
+      ? order.attachAlgoOrders[0]
+      : (order.attachAlgoOrders || {});
+    const attached = {};
+    const existingTp = Number(attachedRaw.tpTriggerPrice || 0);
+    const existingSl = Number(attachedRaw.slTriggerPrice || 0);
+
+    if (takeProfit > 0) {
+      attached.newTpTriggerPrice = String(takeProfit);
+      attached.newTpOrderPrice = '-1';
+      attached.newTpTriggerPriceType = attachedRaw.tpTriggerPriceType || 'last';
+    } else if (existingTp > 0) {
+      attached.newTpTriggerPrice = String(existingTp);
+      attached.newTpOrderPrice = attachedRaw.tpOrderPrice || '-1';
+      attached.newTpTriggerPriceType = attachedRaw.tpTriggerPriceType || 'last';
+    }
+
+    if (stopLoss > 0) {
+      attached.newSlTriggerPrice = String(stopLoss);
+      attached.newSlOrderPrice = '-1';
+      attached.newSlTriggerPriceType = attachedRaw.slTriggerPriceType || 'last';
+    } else if (existingSl > 0) {
+      attached.newSlTriggerPrice = String(existingSl);
+      attached.newSlOrderPrice = attachedRaw.slOrderPrice || '-1';
+      attached.newSlTriggerPriceType = attachedRaw.slTriggerPriceType || 'last';
+    }
+
+    if (!Object.keys(attached).length) {
+      amendResults.push({ ok: false, reason: 'TP/SL anexado sem parâmetros para preservar/alterar' });
+      continue;
+    }
+    const amendPayload = {
+      instId,
+      algoId: String(order.algoId),
+      orderType: 'trigger',
+      requestId: stableRequestId('G', `${order.algoId}:${takeProfit}:${stopLoss}`),
+      attachAlgoOrders: [attached]
+    };
+    const amended = await blofinRequest('POST', '/api/v1/trade/amend-algo', amendPayload);
+    amendResults.push({ ok: responseBusinessOk(amended), response: amended });
+  }
+
+  // TP/SL criados pelo endpoint dedicado são alterados pelo amend-tpsl.
+  for (const order of activeTpslOrders) {
+    if (!order.tpslId) {
+      amendResults.push({ ok: false, reason: 'TP/SL standalone ativo sem tpslId' });
+      continue;
+    }
+    const amendPayload = {
+      instId,
+      tpslId: String(order.tpslId),
+      requestId: stableRequestId('A', `${order.tpslId}:${takeProfit}:${stopLoss}`)
+    };
+    if (takeProfit > 0) amendPayload.newTpTriggerPrice = String(takeProfit);
+    if (stopLoss > 0) amendPayload.newSlTriggerPrice = String(stopLoss);
+    if (takeProfit > 0) amendPayload.newTpOrderPrice = '-1';
+    if (stopLoss > 0) amendPayload.newSlOrderPrice = '-1';
+    const amended = await blofinRequest('POST', '/api/v1/trade/amend-tpsl', amendPayload);
+    amendResults.push({ ok: responseBusinessOk(amended), response: amended });
+  }
+
+  if (amendResults.length) {
+    const allOk = amendResults.every(item => item.ok);
+    return {
+      ok: allOk,
+      instId,
+      stopLoss,
+      takeProfit,
+      positionId: effectivePositionId,
+      amendedOrders: amendResults.length,
+      error: allOk ? null : amendResults.filter(item => !item.ok).map(item => extractBlofinError(item.response) || item.reason).join(' | '),
+      reason: allOk ? null : 'não foi possível alterar todos os TP/SL ativos'
+    };
+  }
+
+  // Sem TP/SL pendente: cria uma proteção nova vinculada à posição exata.
+  const createPayload = {
+    instId,
+    marginMode: pos.marginMode || cfg.marginMode,
+    side: closeSide,
+    positionSide,
+    size: '-1'
+  };
+  if (effectivePositionId) createPayload.positionId = String(effectivePositionId);
+  if (positionSide === 'net') createPayload.reduceOnly = 'true';
   if (takeProfit > 0) {
-    payload.tpTriggerPrice = String(takeProfit);
-    payload.tpOrderPrice = '-1';
+    createPayload.tpTriggerPrice = String(takeProfit);
+    createPayload.tpOrderPrice = '-1';
   }
   if (stopLoss > 0) {
-    payload.slTriggerPrice = String(stopLoss);
-    payload.slOrderPrice = '-1';
+    createPayload.slTriggerPrice = String(stopLoss);
+    createPayload.slOrderPrice = '-1';
   }
-
-  let res = await blofinRequest('POST', '/api/v1/trade/order-tpsl', payload);
-  if (!res.ok) {
-    payload.positionSide = positionSide === 'net' ? (isLong ? 'long' : 'short') : 'net';
-    res = await blofinRequest('POST', '/api/v1/trade/order-tpsl', payload);
-  }
-
-  const detailedError = res.ok ? null : extractBlofinError(res);
+  createPayload.clientOrderId = stableRequestId('T', `${instId}:${positionSide}:${effectivePositionId || 'single'}:${takeProfit}:${stopLoss}`);
+  const created = await blofinRequest('POST', '/api/v1/trade/order-tpsl', createPayload);
+  const ok = responseBusinessOk(created);
   return {
-    ok: res.ok,
+    ok,
     instId,
     stopLoss,
     takeProfit,
-    error: detailedError,
-    reason: detailedError
+    positionId: effectivePositionId,
+    created: ok,
+    error: ok ? null : extractBlofinError(created),
+    reason: ok ? null : extractBlofinError(created)
   };
 }

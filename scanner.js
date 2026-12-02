@@ -4124,6 +4124,21 @@ export async function scanMarket({
   };
 }
 
+export function formatSignalPrice(value) {
+  const price = Math.abs(Number(value));
+  const digits = !Number.isFinite(price) || price === 0 ? 8
+    : price >= 1000 ? 2
+      : price >= 1 ? 4
+        : price >= 0.1 ? 5
+          : price >= 0.01 ? 6
+            : price >= 0.001 ? 7
+              : price >= 0.0001 ? 8
+                : price >= 0.00001 ? 9
+                  : price >= 0.000001 ? 10
+                    : price >= 0.0000001 ? 11 : 12;
+  return Number(value).toFixed(digits);
+}
+
 function signalStrength(score) {
   if (score >= 85) return '🔥 MUITO FORTE';
   if (score >= 78) return '💪 FORTE';
@@ -4133,11 +4148,7 @@ function signalStrength(score) {
 export function signalText(s) {
   const emoji = s.side === 'LONG' ? '🟢' : '🔴';
 
-  const digits =
-    s.entry >= 1000 ? 2 :
-    s.entry >= 1 ? 4 : 6;
-
-  const n = x => Number(x).toFixed(digits);
+  const n = x => formatSignalPrice(x);
 
   const stopPct =
     Math.abs(s.entry - s.stop) / s.entry * 100;
@@ -4200,7 +4211,7 @@ export function signalText(s) {
 
     `🧠 ${s.reasons.slice(0, 4).join(' • ')}\n\n` +
 
-    `<i>V1.12.0: Fast Entry + Profit Recovery · 1 candle · 4H com peso · OI neutro permitido · Google Sync preservado. ` +
+    `<i>V1.12.1: Fast Entry + Profit Recovery · 1 candle · 4H com peso · OI neutro permitido · Google Sync preservado. ` +
     `Futuros envolvem risco elevado e liquidação.</i>`
   );
 }

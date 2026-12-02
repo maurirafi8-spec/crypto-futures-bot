@@ -233,6 +233,15 @@ export function quickScalpLevels({
   };
 }
 
+
+/** Calcula R:R com risco sempre positivo, mesmo quando a perda líquida vem negativa. */
+export function safeRewardRiskRatio(rewardNet, riskNet) {
+  const reward = Number(rewardNet);
+  const risk = Math.abs(Number(riskNet));
+  if (!Number.isFinite(reward) || !Number.isFinite(risk) || reward <= 0 || risk <= 0) return 0;
+  return reward / risk;
+}
+
 /**
  * Guardião Econômico: impede trades onde o R:R ou o break-even sejam matematicamente desvantajosos
  */

@@ -44,6 +44,7 @@ import {
   getBlofinPositions,
   executeBlofinOrder,
   closeBlofinPosition,
+  closeBlofinPositionPartial,
   updateBlofinTpSl,
   formatBlofinInstId,
   blofinExecutionHistory
@@ -62,7 +63,9 @@ import {
   paperReset,
   paperStateInfo,
   paperOpenSymbols,
-  paperHasOpenPosition
+  paperHasOpenPosition,
+  markPaperBlofinEntrySync,
+  markPaperBlofinPartialSync
 } from './paper-trader.js';
 import {
   analyzeHoldPortfolio,
@@ -2147,9 +2150,18 @@ function markAlert(s) {
 }
 
 function digitsFor(price) {
-  if (price >= 1000) return 2;
-  if (price >= 1) return 4;
-  return 6;
+  const value = Math.abs(Number(price));
+  if (!Number.isFinite(value) || value === 0) return 8;
+  if (value >= 1000) return 2;
+  if (value >= 1) return 4;
+  if (value >= 0.1) return 5;
+  if (value >= 0.01) return 6;
+  if (value >= 0.001) return 7;
+  if (value >= 0.0001) return 8;
+  if (value >= 0.00001) return 9;
+  if (value >= 0.000001) return 10;
+  if (value >= 0.0000001) return 11;
+  return 12;
 }
 
 function fmt(price, refPrice = price) {
@@ -3828,6 +3840,17 @@ async function processConfirmedEntrySnapshots(
           } : {})
         };
         executeBlofinOrder(blofinSignal).then(res => {
+          if (paperOpen?.position?.id) {
+            const linkStatus = res.ok && res.positionLinked && res.protectionConfirmed
+              ? 'LINKED'
+              : res.executionUncertain || res.positionLinkPending || (res.ok && (!res.positionLinked || !res.protectionConfirmed))
+                ? 'UNCERTAIN'
+                : 'FAILED';
+            markPaperBlofinEntrySync(paperOpen.position.id, linkStatus, {
+              positionId: res.positionId || null,
+              reason: res.reason || res.error || (linkStatus === 'UNCERTAIN' ? 'ordem enviada, mas vínculo com a posição ainda não confirmado' : '')
+            });
+          }
           if (res.ok) {
             notify(
               `🟢 <b>BLOFIN ${res.mode} — ORDEM EXECUTADA</b>\n` +
@@ -3836,11 +3859,18 @@ async function processConfirmedEntrySnapshots(
               `Contratos: <b>${res.contracts}</b> (~${res.notional} USDT)\n` +
               `Entrada: ${res.entryPrice} · Stop: ${res.stopLoss} · TP: ${res.takeProfit}`
             );
+            if (!res.positionLinked || !res.protectionConfirmed) {
+              notify(
+                `⚠️ <b>BLOFIN — VÍNCULO DA POSIÇÃO PENDENTE</b>\n` +
+                `A ordem foi aceita, mas a proteção inicial ou o vínculo exato da posição não foi confirmado. ` +
+                `A parcial automática ficará suspensa para evitar fechar uma posição diferente. Confira /bpos.`
+              );
+            }
           } else {
             notify(
               `⚠️ <b>BLOFIN ${res.mode} — FALHA NA EXECUÇÃO</b>\n` +
               `Par: <b>${res.instId}</b> · ${signal.side}\n` +
-              `Motivo: <code>${res.error || res.reason || 'Erro desconhecido'}</code>`
+              `Motivo: <code>${res.emergencyClosed ? 'Stop não confirmado; posição encerrada por segurança.' : (res.error || res.reason || 'Erro desconhecido')}</code>`
             );
           }
         }).catch(err => console.error('[blofin] Erro na execução:', err.message));
@@ -3971,35 +4001,212 @@ async function doScan({
       await notify(event);
     }
 
-    // SINCRONIZAÇÃO AUTOMÁTICA EM TEMPO REAL COM A BLOFIN:
+    // SINCRONIZAÇÃO PAPER → BLOFIN. Parciais são processadas antes dos fechamentos finais.
     if (blofinConfig().hasCredentials && blofinConfig().enabled) {
-      // 1. Encerramento automático de posições na BloFin (quando fecha no Paper Trader)
-      for (const closed of paperUpdate.closedPositions || []) {
-        const instId = formatBlofinInstId(closed.symbol);
-        closeBlofinPosition(instId).then(res => {
-          if (res.ok) {
-            notify(
-              `🟢 <b>BLOFIN ${res.mode} — POSIÇÃO FECHADA AUTOMATICAMENTE</b>\n` +
-              `Par: <b>${instId}</b> · ${closed.side}\n` +
-              `Motivo: <code>${closed.outcome}</code>\n` +
-              `💵 PnL Paper: ${closed.netPnl >= 0 ? '+' : ''}${closed.netPnl.toFixed(2)} USDC\n` +
-              `✅ Posição liquidada na corretora em sincronia com o bot!`
+      const partialPositionIds = new Map();
+      const handledClosedPaperIds = new Set();
+      const closedThisCycle = new Set(
+        (paperUpdate.closedPositions || []).map(item => String(item.id || ''))
+      );
+
+      for (const partial of paperUpdate.pendingPartialCloses || []) {
+        const instId = formatBlofinInstId(partial.symbol);
+        const paperId = String(partial.paperPositionId || '');
+        const willClose = Boolean(partial.paperWillClose || closedThisCycle.has(paperId));
+        let canFinalize = false;
+
+        if (partial.blofinSyncStatus === 'FAILED') {
+          markPaperBlofinPartialSync(paperId, 'FAILED');
+          continue;
+        }
+        if (partial.blofinSyncStatus !== 'LINKED') {
+          console.warn(`[blofin] Parcial ${instId} aguardando vínculo seguro da entrada (${partial.blofinSyncStatus || 'PENDING_ENTRY'}).`);
+          continue;
+        }
+
+        // Se a parcial já foi confirmada, só falta mover o stop ou fechar o restante.
+        if (partial.status === 'PENDING_STOP') {
+          const exchangePositionId = partial.blofinPositionId || null;
+          if (exchangePositionId) partialPositionIds.set(paperId, exchangePositionId);
+          if (willClose) {
+            markPaperBlofinPartialSync(paperId, 'PENDING_FINAL_CLOSE', {
+              blofinPositionId: exchangePositionId
+            });
+            canFinalize = true;
+          } else {
+            const stopRes = await updateBlofinTpSl(instId, {
+              stopLoss: partial.stopLoss,
+              side: partial.side,
+              positionId: exchangePositionId
+            });
+            if (stopRes.ok) {
+              markPaperBlofinPartialSync(paperId, 'SYNCED');
+              await notify(
+                `🟢 <b>BLOFIN ${blofinConfig().mode} — STOP PROTEGIDO APÓS PARCIAL</b>\n` +
+                `Par: <b>${instId} ${partial.side}</b>\n` +
+                `🛡 Stop atualizado para <b>${partial.stopLoss}</b> no restante da posição.`
+              );
+            } else if (stopRes.noPosition) {
+              markPaperBlofinPartialSync(paperId, 'NO_POSITION');
+              console.log(`[blofin] ${instId}: posição já encerrada antes da atualização do stop.`);
+            } else {
+              markPaperBlofinPartialSync(paperId, 'PENDING_STOP', {
+                blofinPositionId: exchangePositionId,
+                lastError: stopRes.reason || stopRes.error || 'falha ao atualizar stop'
+              });
+              console.warn(`[blofin] Stop pós-parcial pendente ${instId}: ${stopRes.reason || stopRes.error}`);
+            }
+          }
+        } else if (partial.status === 'PENDING_FINAL_CLOSE') {
+          canFinalize = true;
+        } else {
+          const partialRes = await closeBlofinPositionPartial(instId, {
+            side: partial.side,
+            closePercent: partial.closePercent,
+            clientOrderId: partial.clientOrderId,
+            positionId: partial.blofinPositionId || null,
+            attempts: partial.attempts || 0
+          });
+
+          if (partialRes.ok) {
+            const exchangePositionId = partialRes.positionId || null;
+            if (exchangePositionId) partialPositionIds.set(paperId, exchangePositionId);
+
+            if (willClose) {
+              markPaperBlofinPartialSync(paperId, 'PENDING_FINAL_CLOSE', {
+                blofinPositionId: exchangePositionId,
+                contractsClosed: partialRes.contractsClosed || 0
+              });
+              canFinalize = true;
+            } else {
+              markPaperBlofinPartialSync(paperId, 'PENDING_STOP', {
+                blofinPositionId: exchangePositionId,
+                contractsClosed: partialRes.contractsClosed || 0
+              });
+              const stopRes = await updateBlofinTpSl(instId, {
+                stopLoss: partial.stopLoss,
+                side: partial.side,
+                positionId: exchangePositionId
+              });
+              if (stopRes.ok) {
+                markPaperBlofinPartialSync(paperId, 'SYNCED');
+              } else if (stopRes.noPosition) {
+                markPaperBlofinPartialSync(paperId, 'NO_POSITION');
+              } else {
+                markPaperBlofinPartialSync(paperId, 'PENDING_STOP', {
+                  blofinPositionId: exchangePositionId,
+                  contractsClosed: partialRes.contractsClosed || 0,
+                  lastError: stopRes.reason || stopRes.error || 'falha ao atualizar stop'
+                });
+                await notify(
+                  `⚠️ <b>BLOFIN — PARCIAL EXECUTADA, MAS STOP PENDENTE</b>\n` +
+                  `Par: <b>${instId} ${partial.side}</b>\n` +
+                  `A parcial foi confirmada; o stop para <b>${partial.stopLoss}</b> ainda não foi confirmado. Vou reconciliar sem reenviar a parcial.`
+                );
+              }
+            }
+
+            await notify(
+              `🟢 <b>BLOFIN ${blofinConfig().mode} — PARCIAL ${Number(partial.closePercent || 50).toFixed(0)}% EXECUTADA</b>\n` +
+              `Par: <b>${instId} ${partial.side}</b>\n` +
+              `Contratos fechados: <b>${partialRes.contractsClosed || 'confirmados'}</b>\n` +
+              `${willClose ? 'Fechamento do restante será sincronizado em seguida.' : `🛡 Stop protegido: ${partial.stopLoss}`}`
+            );
+          } else if (partialRes.noPosition) {
+            markPaperBlofinPartialSync(paperId, 'NO_POSITION');
+            if (willClose) handledClosedPaperIds.add(paperId);
+            console.log(`[blofin] ${instId}: sem posição para parcial; provavelmente já encerrada pelo TP/SL da corretora.`);
+          } else if (partialRes.retryable) {
+            markPaperBlofinPartialSync(paperId, 'PENDING_CLOSE', {
+              lastError: partialRes.reason || 'resultado da parcial ainda não confirmado'
+            });
+            if (Number(partial.attempts || 0) === 0) {
+              await notify(
+                `⚠️ <b>BLOFIN — PARCIAL AGUARDANDO RECONCILIAÇÃO</b>\n` +
+                `Par: <b>${instId} ${partial.side}</b>\n` +
+                `${partialRes.reason || 'A API não confirmou o resultado.'}\n` +
+                `Não será enviada uma segunda ordem com outro identificador.`
+              );
+            }
+            console.warn(`[blofin] Parcial pendente ${instId}: ${partialRes.reason}`);
+          } else {
+            markPaperBlofinPartialSync(paperId, 'FAILED');
+            canFinalize = willClose;
+            await notify(
+              `⚠️ <b>BLOFIN — PARCIAL NÃO EXECUTADA</b>\n` +
+              `Par: <b>${instId} ${partial.side}</b>\n` +
+              `Motivo: ${partialRes.reason || 'falha não especificada'}\n` +
+              `A posição permanece protegida pelos níveis já existentes na corretora.`
             );
           }
-        }).catch(err => console.error('[blofin] Erro ao fechar posição automaticamente:', err.message));
+        }
+
+        // Se o PAPER já encerrou o trade, fecha também o restante na BloFin,
+        // inclusive após reinício do processo (PENDING_FINAL_CLOSE persistido).
+        if (canFinalize && !handledClosedPaperIds.has(paperId)) {
+          const exchangePositionId = partialPositionIds.get(paperId) || partial.blofinPositionId || null;
+          const finalRes = await closeBlofinPosition(instId, {
+            side: partial.side,
+            positionId: exchangePositionId,
+            clientOrderId: partial.finalCloseClientOrderId,
+            attempts: partial.attempts || 0
+          });
+          if (finalRes.ok || finalRes.noPosition) {
+            markPaperBlofinPartialSync(paperId, finalRes.ok ? 'SYNCED' : 'NO_POSITION');
+            handledClosedPaperIds.add(paperId);
+            if (finalRes.ok) {
+              await notify(
+                `🟢 <b>BLOFIN ${finalRes.mode} — RESTANTE FECHADO</b>\n` +
+                `Par: <b>${instId} ${partial.side}</b> · posição encerrada após a parcial.`
+              );
+            }
+          } else {
+            markPaperBlofinPartialSync(paperId, 'PENDING_FINAL_CLOSE', {
+              blofinPositionId: exchangePositionId,
+              lastError: finalRes.reason || finalRes.error || 'falha ao fechar restante'
+            });
+            console.warn(`[blofin] Restante da parcial pendente ${instId}: ${finalRes.reason || finalRes.error}`);
+          }
+        }
       }
 
-      // 2. Trailing Stop e Stop Gain automático na BloFin
+      // Fechamentos PAPER sem parcial Quick pendente.
+      for (const closed of paperUpdate.closedPositions || []) {
+        if (handledClosedPaperIds.has(String(closed.id || ''))) continue;
+        const instId = formatBlofinInstId(closed.symbol);
+        const closeClientOrderId = `F${String(closed.id || '')}`.replace(/[^A-Za-z0-9]/g, '').slice(-31);
+        const res = await closeBlofinPosition(instId, {
+          side: closed.side,
+          positionId: partialPositionIds.get(String(closed.id || '')) || null,
+          clientOrderId: closeClientOrderId
+        });
+        if (res.ok) {
+          await notify(
+            `🟢 <b>BLOFIN ${res.mode} — POSIÇÃO FECHADA AUTOMATICAMENTE</b>\n` +
+            `Par: <b>${instId}</b> · ${closed.side}\n` +
+            `Motivo: <code>${closed.outcome}</code>\n` +
+            `💵 PnL Paper: ${closed.netPnl >= 0 ? '+' : ''}${closed.netPnl.toFixed(2)} USDC\n` +
+            `✅ Posição liquidada na corretora em sincronia com o bot!`
+          );
+        } else if (!res.noPosition) {
+          console.warn(`[blofin] Falha ao fechar ${instId} ${closed.side}: ${res.reason || res.error}`);
+        }
+      }
+
+      // Trailing Stop e Stop Gain: alterações são feitas por amendment do TP/SL ativo.
       for (const update of paperUpdate.updatedStops || []) {
+        if (update.blofinSyncStatus !== 'LINKED') continue;
         const instId = formatBlofinInstId(update.symbol);
-        updateBlofinTpSl(instId, {
+        const res = await updateBlofinTpSl(instId, {
           stopLoss: update.newStop,
-          side: update.side
-        }).then(res => {
-          if (res.ok) {
-            console.log(`[blofin] Stop loss atualizado na BloFin para ${instId}: ${update.newStop}`);
-          }
-        }).catch(err => console.error('[blofin] Erro ao sincronizar stop na BloFin:', err.message));
+          side: update.side,
+          positionId: update.blofinPositionId || null
+        });
+        if (res.ok) {
+          console.log(`[blofin] Stop loss atualizado na BloFin para ${instId}: ${update.newStop}`);
+        } else if (!res.noPosition) {
+          console.warn(`[blofin] Erro ao sincronizar stop na BloFin ${instId}: ${res.reason || res.error}`);
+        }
       }
     }
 
@@ -4296,7 +4503,7 @@ async function doScan({
     const directPaperBlocks =
       new Map();
 
-    // V1.12.0 PROFIT RECOVERY:
+    // V1.12.1 PROFIT RECOVERY:
     // Pullback aprovado pela IA NÃO abre imediatamente.
     // Primeiro passa pelo gate PAPER e vira ARMED; a entrada real acontece
     // somente se o próximo candle 5m FECHADO confirmar o rompimento.
@@ -4415,6 +4622,17 @@ async function doScan({
             } : {})
           };
           executeBlofinOrder(blofinSignal).then(res => {
+            if (paperOpen?.position?.id) {
+              const linkStatus = res.ok && res.positionLinked && res.protectionConfirmed
+                ? 'LINKED'
+                : res.executionUncertain || res.positionLinkPending || (res.ok && (!res.positionLinked || !res.protectionConfirmed))
+                  ? 'UNCERTAIN'
+                  : 'FAILED';
+              markPaperBlofinEntrySync(paperOpen.position.id, linkStatus, {
+                positionId: res.positionId || null,
+                reason: res.reason || res.error || (linkStatus === 'UNCERTAIN' ? 'ordem enviada, mas vínculo com a posição ainda não confirmado' : '')
+              });
+            }
             if (res.ok) {
               notify(
                 `🟢 <b>BLOFIN ${res.mode} — ORDEM EXECUTADA</b>\n` +
@@ -4423,11 +4641,18 @@ async function doScan({
                 `Contratos: <b>${res.contracts}</b> (~${res.notional} USDT)\n` +
                 `Entrada: ${res.entryPrice} · Stop: ${res.stopLoss} · TP: ${res.takeProfit}`
               );
+              if (!res.positionLinked || !res.protectionConfirmed) {
+                notify(
+                  `⚠️ <b>BLOFIN — VÍNCULO DA POSIÇÃO PENDENTE</b>\n` +
+                  `A ordem foi aceita, mas não consegui identificar uma única posição correspondente. ` +
+                  `A parcial automática não será enviada para evitar fechar uma posição diferente. Confira /bpos.`
+                );
+              }
             } else {
               notify(
                 `⚠️ <b>BLOFIN ${res.mode} — FALHA NA EXECUÇÃO</b>\n` +
                 `Par: <b>${res.instId}</b> · ${signal.side}\n` +
-                `Motivo: <code>${res.error || res.reason || 'Erro desconhecido'}</code>`
+                `Motivo: <code>${res.emergencyClosed ? 'Stop não confirmado; posição encerrada por segurança.' : (res.error || res.reason || 'Erro desconhecido')}</code>`
               );
             }
           }).catch(err => console.error('[blofin] Erro na execução:', err.message));
@@ -4893,7 +5118,7 @@ async function handleMessage(msg) {
     await sendMessage(
       cfg.token,
       activeChatId,
-      '🤖 <b>Crypto Futures Scanner V1.12.0 PROFIT RECOVERY</b>\n\n' +
+      '🤖 <b>Crypto Futures Scanner V1.12.1 PROFIT RECOVERY</b>\n\n' +
       'Comandos:\n' +
       '/scan — varrer o próximo lote agora\n' +
       '/scheduler — ver rotação automática de 1 minuto\n' +
@@ -4941,7 +5166,7 @@ async function handleMessage(msg) {
     await sendMessage(
       cfg.token,
       activeChatId,
-      `✅ Online — V1.12.0 PROFIT RECOVERY\n` +
+      `✅ Online — V1.12.1 PROFIT RECOVERY\n` +
       `⏱ Scan: ${cfg.intervalMin} min\n` +
       `🛡 Modo: CONFIDENCE GUARD V1.5.9\n` +
       `🤖 APPROVE exige confidence válida; ausente/0% vira WAIT\n` +
@@ -5488,7 +5713,7 @@ http.createServer(async (req, res) => {
   res.end(JSON.stringify({
     ok: true,
     service: 'crypto-futures-scanner',
-    version: '1.12.0-profit-recovery',
+    version: '1.12.1-profit-recovery',
     scanning,
     activeSignals: 0,
     legacyTrackerEnabled: false,
@@ -5550,7 +5775,7 @@ http.createServer(async (req, res) => {
   }));
 }).listen(cfg.port, () => console.log(`HTTP :${cfg.port}`));
 
-console.log('Crypto Futures Scanner V1.12.0 PROFIT RECOVERY pronto ✅');
+console.log('Crypto Futures Scanner V1.12.1 PROFIT RECOVERY pronto ✅');
 
 // Em rolling deploy o processo antigo do Render pode permanecer vivo por
 // alguns segundos. Um pequeno atraso evita duas instâncias consumindo a
