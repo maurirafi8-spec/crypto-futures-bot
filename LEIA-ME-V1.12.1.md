@@ -17,3 +17,8 @@
 - Para evitar misturar posições manuais com posições do bot, a execução BloFin recusa uma nova entrada no mesmo instrumento/lado quando já existe posição correspondente. Em modo NET, recusa nova entrada se já houver qualquer posição nesse instrumento.
 - Se o lote mínimo ou a quantidade disponível não permitir fechar a percentagem solicitada, a parcial não é forçada; o bot avisa e mantém a proteção existente.
 - As rotas da BloFin foram validadas com testes simulados (mocks). Faça a primeira validação operacional somente na DEMO e confira as notificações e `/bpos`.
+
+
+## Atualização V1.12.2 — filtro 4H para LONG
+
+O PAPER agora bloqueia novas entradas LONG quando a estrutura de 4H está explicitamente classificada como SHORT. SHORTs não são alterados. Estrutura 4H LONG, MIXED ou indisponível mantém os critérios anteriores. A regra vem ativada por padrão e pode ser desligada com `PAPER_BLOCK_LONG_4H_CONTRARY=false`.

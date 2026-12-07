@@ -65,6 +65,11 @@ export function paperConfig() {
       String(process.env.PAPER_FAST_ENTRY_ENABLED ?? process.env.PAPER_ACTIVE_BALANCED_ENABLED ?? 'true')
         .toLowerCase() !== 'false',
 
+    // V1.12.2: bloqueia somente LONG quando a estrutura 4H está explicitamente SHORT.
+    // 4H neutro/misto/indisponível mantém os critérios anteriores.
+    blockLongAgainst4h:
+      boolEnv('PAPER_BLOCK_LONG_4H_CONTRARY', true),
+
     // FAST ENTRY: 4H e OI levemente contrário reduzem score,
     // mas não cancelam sozinhos. OI fortemente contrário continua bloqueando.
     fast4hScorePenalty:
@@ -2806,8 +2811,32 @@ function eliteQuickOptions(
   };
 }
 
+export function long4hContraryStatus(signal = {}) {
+  const side = String(signal?.side || '').toUpperCase();
+  const structure4h = String(
+    signal?.marketRegime?.structure4h ??
+    signal?.structure4h ??
+    ''
+  ).toUpperCase();
+
+  return {
+    applies: side === 'LONG',
+    structure4h: structure4h || 'UNKNOWN',
+    contrary: side === 'LONG' && structure4h === 'SHORT'
+  };
+}
+
 export function maybeOpenPaperPosition(signal) {
   ensureDay();
+
+  const cfg = paperConfig();
+  const fourHour = long4hContraryStatus(signal);
+  if (cfg.blockLongAgainst4h && fourHour.contrary) {
+    return {
+      opened: false,
+      reason: 'LONG BLOQUEADO: 4H CONTRÁRIO (estrutura 4H SHORT)'
+    };
+  }
 
   const gate = eligibility(signal);
 
@@ -2817,8 +2846,6 @@ export function maybeOpenPaperPosition(signal) {
       reason: gate.reason
     };
   }
-
-  const cfg = paperConfig();
 
   const strategy =
     strategyDecision(

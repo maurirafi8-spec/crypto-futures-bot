@@ -23,3 +23,12 @@
 - O bot continua usando o PAPER como referência de gestão; a sincronização na BloFin depende da conta, dos lotes mínimos, da disponibilidade de posição e da API da corretora.
 - Em caso de posição ambígua, lote insuficiente ou erro definitivo da corretora, a operação não é forçada; o bot registra/avisa a falha.
 - Testes automatizados cobrem cálculo de R:R, precisão, arredondamento de lote e seleção hedge-safe; não substituem validação na conta DEMO.
+
+
+## V1.12.2 — Filtro direcional 4H para LONG (PAPER)
+- Adicionado `PAPER_BLOCK_LONG_4H_CONTRARY=true` por padrão.
+- Bloqueia a abertura PAPER de LONG somente quando a estrutura 4H está explicitamente classificada como `SHORT`.
+- SHORT permanece inalterado.
+- Estrutura 4H `LONG`, `MIXED`, ausente ou indisponível não é bloqueada por esta regra; nos casos neutros/indefinidos, os critérios anteriores continuam valendo.
+- O bloqueio ocorre antes da avaliação de setup/Quick/Runner e retorna o motivo `LONG BLOQUEADO: 4H CONTRÁRIO (estrutura 4H SHORT)`.
+- Para desativar o filtro, configurar `PAPER_BLOCK_LONG_4H_CONTRARY=false`.
