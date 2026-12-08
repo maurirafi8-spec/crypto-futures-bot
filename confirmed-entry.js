@@ -1059,7 +1059,12 @@ export class ConfirmedEntryManager {
             null,
           aligned4h:
             snap?.marketRegime?.aligned4h ??
-            item.signal.marketRegime?.aligned4h
+            item.signal.marketRegime?.aligned4h,
+          structure4h:
+            snap?.marketRegime?.structure4h ??
+            item.signal.marketRegime?.structure4h ??
+            item.signal.structure4h ??
+            'UNKNOWN'
         },
         trendExhaustion: {
           ...snap.trendExhaustion

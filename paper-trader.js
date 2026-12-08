@@ -2834,7 +2834,7 @@ export function maybeOpenPaperPosition(signal) {
   if (cfg.blockLongAgainst4h && fourHour.contrary) {
     return {
       opened: false,
-      reason: 'LONG BLOQUEADO: 4H CONTRÁRIO (estrutura 4H SHORT)'
+      reason: `LONG BLOQUEADO: 4H SHORT explícito (estrutura=${fourHour.structure4h})`
     };
   }
 
@@ -3279,7 +3279,7 @@ export function maybeOpenPaperPosition(signal) {
       setupStructure1h:
         signal.structure1h || null,
       setupStructure4h:
-        signal.structure4h || null,
+        signal.marketRegime?.structure4h || signal.structure4h || 'UNKNOWN',
       setupVolumeRatio:
         Number(signal.t5?.volumeRatio || 0),
       setupOiPct:

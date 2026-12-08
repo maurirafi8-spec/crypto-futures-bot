@@ -22,3 +22,8 @@
 ## Atualização V1.12.2 — filtro 4H para LONG
 
 O PAPER agora bloqueia novas entradas LONG quando a estrutura de 4H está explicitamente classificada como SHORT. SHORTs não são alterados. Estrutura 4H LONG, MIXED ou indisponível mantém os critérios anteriores. A regra vem ativada por padrão e pode ser desligada com `PAPER_BLOCK_LONG_4H_CONTRARY=false`.
+
+
+## V1.12.3 — Diagnóstico do filtro 4H
+
+Os diagnósticos agora separam `4H SHORT` (contrário) de `4H MIXED` (sem direção clara). A estrutura 4H também é preservada durante o fluxo ARMED/Confirmed Entry até a abertura PAPER. O bloqueio continua restrito a LONG com 4H explicitamente SHORT. Nenhum parâmetro de estratégia ou risco foi alterado.

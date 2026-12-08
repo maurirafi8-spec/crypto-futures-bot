@@ -1298,6 +1298,13 @@ function marketRegimeStatus({
           ? 'CHOP'
           : 'TRANSITION';
 
+  const fourHourLabel =
+    aligned4h
+      ? `${structure4h} ALINHADO`
+      : structure4h === 'MIXED'
+        ? 'MIXED SEM DIREÇÃO CLARA'
+        : `${structure4h} CONTRÁRIO`;
+
   return {
     regime,
     pullbackAllowed:
@@ -1320,12 +1327,12 @@ function marketRegimeStatus({
     volumeRatio,
     reason:
       regime === 'TREND'
-        ? `TREND: 15m+1H alinhados · 4H ${aligned4h ? 'OK' : 'CONTRÁRIO'} · slope15 ${slope15.toFixed(2)} ATR · slope1H ${slope1h.toFixed(2)} ATR`
+        ? `TREND: 15m+1H alinhados · 4H ${fourHourLabel} · slope15 ${slope15.toFixed(2)} ATR · slope1H ${slope1h.toFixed(2)} ATR`
         : regime === 'EXPANSION'
-          ? `EXPANSION: tendência + volume ${volumeRatio.toFixed(2)}x + corpo ${body5.toFixed(2)} ATR`
+          ? `EXPANSION: tendência + volume ${volumeRatio.toFixed(2)}x + corpo ${body5.toFixed(2)} ATR · 4H ${fourHourLabel}`
           : regime === 'CHOP'
-            ? `CHOP: estrutura/slope fracos · spread1H ${emaSpread1h.toFixed(2)} ATR`
-            : 'TRANSITION: estrutura ainda sem regime limpo'
+            ? `CHOP: estrutura/slope fracos · spread1H ${emaSpread1h.toFixed(2)} ATR · 4H ${fourHourLabel}`
+            : `TRANSITION: estrutura ainda sem regime limpo · 4H ${fourHourLabel}`
   };
 }
 
@@ -1379,8 +1386,11 @@ function trendExhaustionStatus({
   const rsi1h =
     finiteNumber(t1h?.rsi, 50);
 
+  const structure4h =
+    directionalStructure(t4h);
+
   const aligned4h =
-    directionalStructure(t4h) === side;
+    structure4h === side;
 
   const prior =
     Array.isArray(candles5m)
@@ -1511,7 +1521,9 @@ function trendExhaustionStatus({
         ? reasons.join(' · ')
         : aligned4h
           ? '4H alinhado e tendência sem sinais fortes de exaustão'
-          : '4H contrário: não bloqueia; entra como peso de score no FAST ENTRY'
+          : structure4h === 'MIXED'
+          ? '4H MIXED: sem direção clara; não aciona bloqueio de LONG'
+          : `4H ${structure4h} contrário: não bloqueia neste diagnóstico; verificação de bloqueio ocorre na abertura PAPER`
   };
 }
 
