@@ -60,6 +60,7 @@ import {
   paperPerformanceText,
   paperPause,
   paperResume,
+  paperSetDirection,
   paperReset,
   paperStateInfo,
   paperOpenSymbols,
@@ -5147,6 +5148,8 @@ async function handleMessage(msg) {
       '/googletest — testar sincronização Google\n' +
       '/paperpause — pausar novas entradas paper\n' +
       '/paperresume — reativar paper trading\n' +
+      '/offlong /onlong — bloquear/liberar LONG\n' +
+      '/offshort /onshort — bloquear/liberar SHORT\n' +
       '/paperreset CONFIRM — zerar histórico/banca virtual\n' +
       '/kill — pausar e desarmar executor Hyperliquid\n' +
       '/resume — reativar executor Hyperliquid (continua desarmado)\n' +
@@ -5331,6 +5334,18 @@ async function handleMessage(msg) {
       cfg.token,
       activeChatId,
       googleSyncStatusText()
+    );
+  } else if (['/offlong', '/onlong', '/offshort', '/onshort'].includes(text.trim().split(/\\s+/)[0].toLowerCase())) {
+    const command = text.trim().split(/\\s+/)[0].toLowerCase();
+    const side = command.endsWith('long') ? 'LONG' : 'SHORT';
+    const enabled = command.startsWith('/on');
+    const directions = paperSetDirection(side, enabled);
+    await sendMessage(
+      cfg.token,
+      activeChatId,
+      `Direcao ${side}: ${enabled ? 'LIBERADA' : 'BLOQUEADA'} para novas entradas.\\n` +
+      `LONG: ${directions.longEnabled ? 'ON' : 'OFF'} � SHORT: ${directions.shortEnabled ? 'ON' : 'OFF'}\\n` +
+      `Posicoes ja abertas continuam sendo gerenciadas normalmente.`
     );
   } else if (text.startsWith('/paperpause')) {
     paperPause();

@@ -655,6 +655,8 @@ function freshState() {
     totalGrossPnl: 0,
     totalNetPnl: 0,
     paused: false,
+    longEnabled: true,
+    shortEnabled: true,
     openPositions: [],
     closedTrades: [],
     pendingBlofinPartialCloses: [],
@@ -679,6 +681,8 @@ function sanitizeState(raw) {
   return {
     ...base,
     ...raw,
+    longEnabled: raw.longEnabled !== false,
+    shortEnabled: raw.shortEnabled !== false,
     openPositions:
       Array.isArray(raw.openPositions)
         ? raw.openPositions
@@ -2039,6 +2043,14 @@ function eligibility(signal) {
       ok: false,
       reason: 'paper trading pausado'
     };
+  }
+
+  if (signalSide === 'LONG' && !state.longEnabled) {
+    return { ok: false, reason: 'entradas LONG desativadas pelo comando /offlong' };
+  }
+
+  if (signalSide === 'SHORT' && !state.shortEnabled) {
+    return { ok: false, reason: 'entradas SHORT desativadas pelo comando /offshort' };
   }
 
   if (
@@ -6785,6 +6797,7 @@ export function paperStatusText() {
     '⚡ <b>PAPER TRADING — V1.12.1 PROFIT RECOVERY</b>',
     '',
     `Status: ${cfg.enabled ? '✅ ATIVO' : '⛔ DESATIVADO'} · ${state.paused ? '⏸ PAUSADO' : '▶️ RODANDO'}`,
+    `Direcoes: LONG ${state.longEnabled ? 'ON' : 'OFF'} � SHORT ${state.shortEnabled ? 'ON' : 'OFF'}`,
     `💰 Banca inicial: ${state.startingBalance.toFixed(2)} USDC`,
     `🏦 Saldo realizado: ${state.balance.toFixed(2)} USDC`,
     `📈 Equity: ${equity.toFixed(2)} USDC`,
@@ -6949,6 +6962,16 @@ export function paperResume() {
   return state.paused;
 }
 
+export function paperSetDirection(side, enabled) {
+  const normalized = String(side || '').toUpperCase();
+  if (normalized === 'LONG') state.longEnabled = Boolean(enabled);
+  else if (normalized === 'SHORT') state.shortEnabled = Boolean(enabled);
+  else return null;
+  saveState();
+  googleSyncPaperEvent(`PAPER_${normalized}_${enabled ? 'ENABLED' : 'DISABLED'}`);
+  return { longEnabled: state.longEnabled, shortEnabled: state.shortEnabled };
+}
+
 export function paperReset() {
   state = freshState();
   saveState();
@@ -6962,6 +6985,8 @@ export function paperStateInfo() {
   return {
     enabled: cfg.enabled,
     paused: state.paused,
+    longEnabled: state.longEnabled,
+    shortEnabled: state.shortEnabled,
     balance: state.balance,
     equity: currentEquity(),
     openPositions: state.openPositions.length,
