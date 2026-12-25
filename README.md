@@ -21,3 +21,17 @@ Bot de trading algorítmico com inteligência artificial para futuros perpétuos
    - Para modo simulado (dinheiro virtual), mantenha: `BLOFIN_DEMO=true`.
 3. Execute `npm install` e `npm start`.
 4. No Telegram, envie `/blofin` para verificar a conexão e saldo.
+
+
+## Comandos Telegram — BloFin
+
+- `/mode` ou `/config`: mostra o modo e as configuracoes atuais.
+- `/demo` e depois `/confirmdemo`: solicita e confirma a troca para DEMO.
+- `/real` e depois `/confirmreal`: solicita e confirma a troca para REAL.
+- `/leverage 5`: define a alavancagem das novas ordens BloFin (1 a 50x).
+- `/margin 15`: define a margem por nova ordem BloFin (1 a 10000 USDT).
+- `/maxpos 3`: define o maximo de posicoes BloFin simultaneas (1 a 20).
+
+A troca de ambiente exige segunda confirmacao, valida as credenciais e consulta as posicoes nas contas atual e destino. A troca e recusada se qualquer conta tiver posicoes abertas ou nao puder ser consultada. O bot nunca fecha posicoes para permitir a troca. `/btest` fica desativado no modo REAL. Os controles afetam somente a execucao BloFin; as configuracoes PAPER permanecem separadas. Os comandos ficam restritos ao `TELEGRAM_CHAT_ID`.
+
+As mesmas tres credenciais `BLOFIN_API_KEY`, `BLOFIN_SECRET_KEY` e `BLOFIN_PASSPHRASE` sao usadas tanto no modo DEMO quanto no REAL (com override opcional via `BLOFIN_DEMO_*` / `BLOFIN_LIVE_*`). Nunca envie arquivos `.env` ao GitHub.

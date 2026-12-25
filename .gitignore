@@ -5,3 +5,8 @@ paper-state.json
 paper-state.json.tmp
 *.log
 .DS_Store
+
+blofin-runtime-state.json
+blofin-runtime-state.json.tmp
+
+.env.production

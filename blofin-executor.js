@@ -5,6 +5,7 @@
 // ==============================================================
 
 import crypto from 'node:crypto';
+import { getBlofinRuntimeSettings } from './blofin-runtime.js';
 
 export const BLOFIN_EXECUTOR_VERSION = 'V1.5 Partial-Sync + Idempotent + Hedge-Safe';
 
@@ -64,14 +65,16 @@ export function formatBlofinInstId(symbol = '') {
   return `${base}-USDT`;
 }
 
-export function blofinConfig() {
-  const isDemo = boolEnv('BLOFIN_DEMO', true);
-  // Limpa aspas ou espaços acidentais colados no Render
-  const clean = v => String(v || '').trim().replace(/^["']|["']$/g, '').trim();
-  const apiKey = clean(process.env.BLOFIN_API_KEY);
-  const secretKey = clean(process.env.BLOFIN_SECRET_KEY);
-  const passphrase = clean(process.env.BLOFIN_PASSPHRASE);
-
+export function blofinConfig(modeOverride = null) {
+  const runtime = getBlofinRuntimeSettings();
+  const mode = String(modeOverride || runtime.mode || 'DEMO').toUpperCase();
+  const isDemo = mode !== 'LIVE';
+  // Mesmas três credenciais podem ser usadas em DEMO e REAL (com override opcional por ambiente).
+  const clean = v => String(v || '').trim().replace(/^['"]|['"]$/g, '').trim();
+  const prefix = isDemo ? 'BLOFIN_DEMO' : 'BLOFIN_LIVE';
+  const apiKey = clean(process.env[`${prefix}_API_KEY`] || process.env.BLOFIN_API_KEY);
+  const secretKey = clean(process.env[`${prefix}_SECRET_KEY`] || process.env.BLOFIN_SECRET_KEY);
+  const passphrase = clean(process.env[`${prefix}_PASSPHRASE`] || process.env.BLOFIN_PASSPHRASE);
   const hasCredentials = Boolean(apiKey && secretKey && passphrase);
 
   return {
@@ -84,11 +87,11 @@ export function blofinConfig() {
     secretKey,
     passphrase,
     hasCredentials,
-    leverage: Math.trunc(numEnv('BLOFIN_LEVERAGE', 5, 1, 50)),
-    marginUsdt: numEnv('BLOFIN_MARGIN_USDT', 12, 1, 10000),
+    leverage: runtime.leverage,
+    marginUsdt: runtime.marginUsdt,
     marginReserveUsdt: numEnv('BLOFIN_MARGIN_RESERVE_USDT', 0.50, 0, 1000),
     marginMode: String(process.env.BLOFIN_MARGIN_MODE || 'cross').toLowerCase(),
-    maxOpenPositions: Math.trunc(numEnv('BLOFIN_MAX_OPEN_POSITIONS', 4, 1, 20)),
+    maxOpenPositions: runtime.maxOpenPositions,
     stocksEnabled: boolEnv('BLOFIN_STOCKS_ENABLED', true),
     minAiConfidence: numEnv('BLOFIN_MIN_AI_CONFIDENCE', 75, 0, 100),
     minScore: numEnv('BLOFIN_MIN_SCORE', 80, 0, 100),
@@ -489,7 +492,7 @@ export async function testBlofinAccount() {
       ok: false,
       configured: false,
       mode: cfg.mode,
-      message: 'Chaves BLOFIN_API_KEY, BLOFIN_SECRET_KEY e BLOFIN_PASSPHRASE ainda não configuradas no Render.'
+      message: `Credenciais ${cfg.mode} da BloFin ainda não configuradas no Render. Configure BLOFIN_API_KEY, BLOFIN_SECRET_KEY e BLOFIN_PASSPHRASE.`
     };
   }
 
@@ -497,27 +500,31 @@ export async function testBlofinAccount() {
 
   // Detecta se a chave pertence ao ambiente oposto sem enviar ordens.
   if (!account.ok && cfg.isDemo) {
-    const liveCfg = { ...cfg, isDemo: false, mode: 'LIVE', apiUrl: LIVE_API_URL };
-    const liveAccount = await getBlofinFuturesBalance(liveCfg);
+    const liveCfg = blofinConfig('LIVE');
+    const liveAccount = liveCfg.hasCredentials
+      ? await getBlofinFuturesBalance(liveCfg)
+      : { ok: false };
     if (liveAccount.ok) {
       return {
         ok: false,
         configured: true,
         mode: cfg.mode,
-        message: '⚡ DETECTADO: Sua chave API foi criada na conta REAL (Live), não na Sandbox Demo! Mude no Render: BLOFIN_DEMO=false'
+        message: 'Conta REAL detectada. Use /real seguido de /confirmreal para alternar para o ambiente REAL.'
       };
     }
   }
 
   if (!account.ok && !cfg.isDemo) {
-    const demoCfg = { ...cfg, isDemo: true, mode: 'DEMO', apiUrl: DEMO_API_URL };
-    const demoAccount = await getBlofinFuturesBalance(demoCfg);
+    const demoCfg = blofinConfig('DEMO');
+    const demoAccount = demoCfg.hasCredentials
+      ? await getBlofinFuturesBalance(demoCfg)
+      : { ok: false };
     if (demoAccount.ok) {
       return {
         ok: false,
         configured: true,
         mode: cfg.mode,
-        message: '⚡ DETECTADO: Sua chave API é da Sandbox DEMO! Mude no Render: BLOFIN_DEMO=true'
+        message: 'Conta DEMO detectada. Use /demo seguido de /confirmdemo para voltar ao ambiente DEMO.'
       };
     }
   }
@@ -554,8 +561,8 @@ export async function testBlofinAccount() {
   };
 }
 
-async function fetchNormalizedBlofinPositions(instId = null) {
-  const cfg = blofinConfig();
+async function fetchNormalizedBlofinPositions(instId = null, customCfg = null) {
+  const cfg = customCfg || blofinConfig();
   if (!cfg.hasCredentials) {
     return { ok: false, positions: [], reason: 'credenciais BloFin não configuradas' };
   }
@@ -563,7 +570,7 @@ async function fetchNormalizedBlofinPositions(instId = null) {
   const path = instId
     ? `/api/v1/account/positions?instId=${encodeURIComponent(instId)}`
     : '/api/v1/account/positions';
-  const res = await blofinRequest('GET', path);
+  const res = await blofinRequest('GET', path, null, cfg);
   if (!res.ok || !Array.isArray(res.data)) {
     return { ok: false, positions: [], reason: extractBlofinError(res), response: res };
   }
@@ -579,6 +586,36 @@ export async function getBlofinPositions(instId = null) {
   return result.ok ? result.positions : [];
 }
 
+export async function validateBlofinMode(mode) {
+  const targetMode = String(mode || '').toUpperCase();
+  if (!['DEMO', 'LIVE'].includes(targetMode)) {
+    return { ok: false, mode: targetMode, message: 'Modo inválido.' };
+  }
+  const targetCfg = blofinConfig(targetMode);
+  if (!targetCfg.hasCredentials) {
+    return {
+      ok: false,
+      mode: targetMode,
+      message: `Credenciais ${targetMode} ausentes. Configure BLOFIN_API_KEY, BLOFIN_SECRET_KEY e BLOFIN_PASSPHRASE no Render.`
+    };
+  }
+  const account = await getBlofinFuturesBalance(targetCfg);
+  if (!account.ok) {
+    return { ok: false, mode: targetMode, message: `Não foi possível validar a conta ${targetMode}: ${account.message}` };
+  }
+  const positionResult = await fetchNormalizedBlofinPositions(null, targetCfg);
+  if (!positionResult.ok) {
+    return { ok: false, mode: targetMode, message: `Não foi possível confirmar as posições da conta ${targetMode}: ${positionResult.reason}` };
+  }
+  return {
+    ok: true,
+    mode: targetMode,
+    openPositions: positionResult.positions.length,
+    availableUsdt: account.availableUsdt,
+    message: `Conta ${targetMode} autenticada; ${positionResult.positions.length} posição(ões) aberta(s).`
+  };
+}
+
 export const blofinExecutionHistory = [];
 
 export async function executeBlofinOrder(signal, options = {}) {
@@ -589,7 +626,7 @@ export async function executeBlofinOrder(signal, options = {}) {
   }
 
   if (!cfg.hasCredentials) {
-    return { ok: false, reason: 'chaves BLOFIN_API_KEY não configuradas' };
+    return { ok: false, reason: `credenciais BloFin ${cfg.mode} não configuradas` };
   }
 
   const rawSymbol = String(signal?.symbol || signal?.dataSymbol || '').toUpperCase();

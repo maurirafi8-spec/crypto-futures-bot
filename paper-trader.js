@@ -6794,7 +6794,7 @@ export function paperStatusText() {
       : null;
 
   return [
-    '⚡ <b>PAPER TRADING — V1.12.1 PROFIT RECOVERY</b>',
+    '⚡ <b>PAPER TRADING — V1.12.5 RUNTIME CONTROLS</b>',
     '',
     `Status: ${cfg.enabled ? '✅ ATIVO' : '⛔ DESATIVADO'} · ${state.paused ? '⏸ PAUSADO' : '▶️ RODANDO'}`,
     `Direcoes: LONG ${state.longEnabled ? 'ON' : 'OFF'} � SHORT ${state.shortEnabled ? 'ON' : 'OFF'}`,

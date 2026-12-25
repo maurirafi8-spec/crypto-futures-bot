@@ -47,8 +47,10 @@ import {
   closeBlofinPositionPartial,
   updateBlofinTpSl,
   formatBlofinInstId,
-  blofinExecutionHistory
+  blofinExecutionHistory,
+  validateBlofinMode
 } from './blofin-executor.js';
+import { updateBlofinRuntimeSettings } from './blofin-runtime.js';
 import {
   paperConfig,
   paperEligibilityPreview,
@@ -563,6 +565,7 @@ const cfg = {
 if (!cfg.token) throw new Error('BOT_TOKEN não configurado');
 
 let activeChatId = cfg.chatId;
+let pendingBlofinModeChange = null;
 let updateOffset = 0;
 let scanning = false;
 const cooldown = new Map();
@@ -4970,6 +4973,10 @@ async function handleBlofinManualTest(argsText, activeChatId) {
   try {
     const bCfg = blofinConfig();
 
+    if (!bCfg.isDemo) {
+      return await sendMessage(botToken, targetChatId, '/btest fica desativado no modo REAL para evitar ordens de teste com dinheiro real.');
+    }
+
     if (!bCfg.hasCredentials) {
       return await sendMessage(
         botToken,
@@ -5095,6 +5102,42 @@ async function handleBlofinClose(argsText, activeChatId) {
   }
 }
 
+async function applyBlofinModeChange(targetMode) {
+  const currentMode = blofinConfig().mode;
+  const currentAccount = await validateBlofinMode(currentMode);
+  if (!currentAccount.ok) {
+    return { ok: false, message: `Troca cancelada. Nao foi possivel validar a conta atual (${currentMode}): ${currentAccount.message}` };
+  }
+  if (currentAccount.openPositions > 0) {
+    return { ok: false, message: `Troca bloqueada: ${currentMode} tem ${currentAccount.openPositions} posicao(oes) aberta(s). O bot nao fechara posicoes automaticamente.` };
+  }
+  if (targetMode !== currentMode) {
+    const targetAccount = await validateBlofinMode(targetMode);
+    if (!targetAccount.ok) return { ok: false, message: `Troca cancelada: ${targetAccount.message}` };
+    if (targetAccount.openPositions > 0) {
+      return { ok: false, message: `Troca bloqueada: ${targetMode} ja tem ${targetAccount.openPositions} posicao(oes) aberta(s).` };
+    }
+  }
+  const saved = updateBlofinRuntimeSettings({ mode: targetMode });
+  if (!saved.ok) return { ok: false, message: `Nao foi possivel salvar o modo: ${saved.reason}` };
+  return { ok: true, message: `Modo BloFin alterado para ${targetMode}. Conta validada e sem posicoes abertas.` };
+}
+
+function blofinRuntimeSummary() {
+  const c = blofinConfig();
+  const p = paperStateInfo();
+  return [
+    '<b>CONFIGURACOES ATUAIS</b>',
+    `Modo BloFin: <b>${c.mode}</b> | credenciais ${c.hasCredentials ? 'configuradas' : 'ausentes'}`,
+    `Alavancagem BloFin: <b>${c.leverage}x</b>`,
+    `Margem por nova ordem BloFin: <b>${c.marginUsdt.toFixed(2)} USDT</b>`,
+    `Limite de posicoes simultaneas BloFin: <b>${c.maxOpenPositions}</b>`,
+    `PAPER: ${p.enabled ? 'ON' : 'OFF'} | LONG ${p.longEnabled ? 'ON' : 'OFF'} | SHORT ${p.shortEnabled ? 'ON' : 'OFF'} | posicoes PAPER abertas ${p.openPositions}`, 
+    '',
+    '<i>Alavancagem, margem e limite afetam somente novas ordens BloFin. Posicoes abertas e configuracoes PAPER nao mudam.</i>'
+  ].join('\n');
+}
+
 async function handleMessage(msg) {
   const text = (msg.text || '').trim();
   const plainHoldCommand = /^HOLD(?:\s|$)/i.test(text);
@@ -5103,6 +5146,70 @@ async function handleMessage(msg) {
   activeChatId = String(msg.chat.id);
   const senderInfo = msg.from ? (msg.from.username ? `@${msg.from.username}` : (msg.from.first_name || 'user')) : 'user';
   console.log(`[telegram] [chat:${activeChatId}] Mensagem recebida de ${senderInfo}: "${text}"`);
+
+  const commandToken = text.trim().split(/\s+/)[0].split('@')[0].toLowerCase();
+  if (['/btest', '/bclose'].includes(commandToken) && (!cfg.chatId || String(msg.chat.id) !== String(cfg.chatId))) {
+    await sendMessage(cfg.token, activeChatId, 'Comando restrito ao administrador. Configure TELEGRAM_CHAT_ID no Render com o ID deste chat.');
+    return;
+  }
+  const protectedCommands = new Set(['/mode', '/demo', '/real', '/confirmdemo', '/confirmreal', '/leverage', '/margin', '/maxpos', '/config']);
+  if (protectedCommands.has(commandToken)) {
+    if (!cfg.chatId || String(msg.chat.id) !== String(cfg.chatId)) {
+      await sendMessage(cfg.token, activeChatId, 'Comando restrito ao administrador. Configure TELEGRAM_CHAT_ID no Render com o ID deste chat.');
+      return;
+    }
+    const parts = text.trim().split(/\s+/);
+    const arg = parts[1];
+    if (commandToken === '/mode' || commandToken === '/config') {
+      await sendMessage(cfg.token, activeChatId, blofinRuntimeSummary());
+      return;
+    }
+    if (commandToken === '/demo' || commandToken === '/real') {
+      const target = commandToken === '/demo' ? 'DEMO' : 'LIVE';
+      pendingBlofinModeChange = { mode: target, expiresAt: Date.now() + 120000 };
+      const prompt = target === 'LIVE'
+        ? 'ATENCAO: solicitacao para ativar a conta REAL. Nenhuma ordem foi enviada. Confirme em ate 2 minutos com /confirmreal. As duas contas precisam ser validadas e estar sem posicoes abertas.'
+        : 'Solicitacao para voltar a DEMO. Nenhuma ordem foi enviada. Confirme em ate 2 minutos com /confirmdemo. As duas contas precisam ser validadas e estar sem posicoes abertas.';
+      await sendMessage(cfg.token, activeChatId, prompt);
+      return;
+    }
+    if (commandToken === '/confirmdemo' || commandToken === '/confirmreal') {
+      const target = commandToken === '/confirmdemo' ? 'DEMO' : 'LIVE';
+      if (!pendingBlofinModeChange || pendingBlofinModeChange.mode !== target || pendingBlofinModeChange.expiresAt < Date.now()) {
+        pendingBlofinModeChange = null;
+        await sendMessage(cfg.token, activeChatId, `Nao ha confirmacao pendente para ${target}. Envie /${target.toLowerCase()} primeiro.`);
+        return;
+      }
+      pendingBlofinModeChange = null;
+      try {
+        const result = await applyBlofinModeChange(target);
+        await sendMessage(cfg.token, activeChatId, result.ok
+          ? `SUCESSO: ${result.message} Use /mode para conferir. As novas ordens usarao este ambiente.`
+          : `BLOQUEADO: ${result.message}`);
+      } catch (error) {
+        await sendMessage(cfg.token, activeChatId, `Falha ao validar a troca de modo: ${String(error?.message || error).replace(/[<>&]/g, '')}`);
+      }
+      return;
+    }
+    const n = Number(arg);
+    if (!arg || !Number.isFinite(n)) {
+      const usage = commandToken === '/leverage' ? 'Uso: /leverage 5 (inteiro de 1 a 50x)' : commandToken === '/margin' ? 'Uso: /margin 15 (de 1 a 10000 USDT)' : 'Uso: /maxpos 3 (inteiro de 1 a 20)';
+      await sendMessage(cfg.token, activeChatId, usage);
+      return;
+    }
+    const patch = commandToken === '/leverage' ? { leverage: n } : commandToken === '/margin' ? { marginUsdt: n } : { maxOpenPositions: n };
+    const saved = updateBlofinRuntimeSettings(patch);
+    if (!saved.ok) {
+      await sendMessage(cfg.token, activeChatId, `Configuracao invalida: ${saved.reason}`);
+      return;
+    }
+    const c = blofinConfig();
+    const confirmation = commandToken === '/leverage' ? `Novas ordens BloFin usarao ${c.leverage}x de alavancagem.`
+      : commandToken === '/margin' ? `Novas ordens BloFin usarao ${c.marginUsdt.toFixed(2)} USDT de margem.`
+      : `Limite de posicoes simultaneas BloFin definido para ${c.maxOpenPositions}.`;
+    await sendMessage(cfg.token, activeChatId, `Salvo. ${confirmation} Posicoes abertas nao serao alteradas. Use /config para conferir.`);
+    return;
+  }
 
   if (/^\/(?:ping|test)(?:\s|@|$)/i.test(text)) {
     const bCfg = blofinConfig();
@@ -5119,7 +5226,7 @@ async function handleMessage(msg) {
     await sendMessage(
       cfg.token,
       activeChatId,
-      '🤖 <b>Crypto Futures Scanner V1.12.1 PROFIT RECOVERY</b>\n\n' +
+      '🤖 <b>Crypto Futures Scanner V1.12.5 RUNTIME CONTROLS</b>\n\n' +
       'Comandos:\n' +
       '/scan — varrer o próximo lote agora\n' +
       '/scheduler — ver rotação automática de 1 minuto\n' +
@@ -5150,6 +5257,12 @@ async function handleMessage(msg) {
       '/paperresume — reativar paper trading\n' +
       '/offlong /onlong — bloquear/liberar LONG\n' +
       '/offshort /onshort — bloquear/liberar SHORT\n' +
+      '/mode /config - ver configuracoes BloFin\n' +
+      '/demo depois /confirmdemo - trocar para DEMO\n' +
+      '/real depois /confirmreal - solicitar modo REAL\n' +
+      '/leverage 5 - definir alavancagem BloFin\n' +
+      '/margin 15 - definir margem BloFin em USDT\n' +
+      '/maxpos 3 - definir limite de posicoes BloFin\n' +
       '/paperreset CONFIRM — zerar histórico/banca virtual\n' +
       '/kill — pausar e desarmar executor Hyperliquid\n' +
       '/resume — reativar executor Hyperliquid (continua desarmado)\n' +
@@ -5169,7 +5282,7 @@ async function handleMessage(msg) {
     await sendMessage(
       cfg.token,
       activeChatId,
-      `✅ Online — V1.12.1 PROFIT RECOVERY\n` +
+      `✅ Online — V1.12.5 RUNTIME CONTROLS\n` +
       `⏱ Scan: ${cfg.intervalMin} min\n` +
       `🛡 Modo: CONFIDENCE GUARD V1.5.9\n` +
       `🤖 APPROVE exige confidence válida; ausente/0% vira WAIT\n` +
@@ -5335,8 +5448,8 @@ async function handleMessage(msg) {
       activeChatId,
       googleSyncStatusText()
     );
-  } else if (['/offlong', '/onlong', '/offshort', '/onshort'].includes(text.trim().split(/\\s+/)[0].toLowerCase())) {
-    const command = text.trim().split(/\\s+/)[0].toLowerCase();
+  } else if (['/offlong', '/onlong', '/offshort', '/onshort'].includes(text.trim().split(/\s+/)[0].toLowerCase())) {
+    const command = text.trim().split(/\s+/)[0].toLowerCase();
     const side = command.endsWith('long') ? 'LONG' : 'SHORT';
     const enabled = command.startsWith('/on');
     const directions = paperSetDirection(side, enabled);
@@ -5448,7 +5561,7 @@ async function handleMessage(msg) {
       cfg.token,
       activeChatId,
       `🔑 <b>Hyperliquid Agent/API Wallet</b>\n\n` +
-      `Agent key: ${agent.configured ? '✅ configurada' : '❌ não configurada'}\n` +
+      `Agent key: ${agent.configuradas ? '✅ configurada' : '❌ não configurada'}\n` +
       `Agent address: <code>${agent.address || '—'}</code>\n` +
       `Master pública: ${agent.masterConfigured ? '✅ configurada' : '❌ não configurada'}\n` +
       `Aprovação testnet: ${agent.approved ? '✅ ATIVA' : '❌ NÃO ATIVA'}\n` +
@@ -5728,7 +5841,7 @@ http.createServer(async (req, res) => {
   res.end(JSON.stringify({
     ok: true,
     service: 'crypto-futures-scanner',
-    version: '1.12.1-profit-recovery',
+    version: '1.12.5-runtime-controls',
     scanning,
     activeSignals: 0,
     legacyTrackerEnabled: false,
@@ -5772,7 +5885,7 @@ http.createServer(async (req, res) => {
     paperTrading: paperStateInfo(),
     googleSync: {
       enabled: googleSyncConfig().enabled,
-      configured: googleSyncConfig().configured,
+      configuradas: googleSyncConfig().configuradas,
       stats: googleSyncStats()
     },
     holdAI: {
@@ -5790,7 +5903,7 @@ http.createServer(async (req, res) => {
   }));
 }).listen(cfg.port, () => console.log(`HTTP :${cfg.port}`));
 
-console.log('Crypto Futures Scanner V1.12.1 PROFIT RECOVERY pronto ✅');
+console.log('Crypto Futures Scanner V1.12.5 RUNTIME CONTROLS pronto ✅');
 
 // Em rolling deploy o processo antigo do Render pode permanecer vivo por
 // alguns segundos. Um pequeno atraso evita duas instâncias consumindo a
