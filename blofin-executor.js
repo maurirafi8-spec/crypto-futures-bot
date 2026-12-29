@@ -6,6 +6,15 @@
 
 import crypto from 'node:crypto';
 import { getBlofinRuntimeSettings } from './blofin-runtime.js';
+import {
+  getDcaConfig,
+  planDcaLots,
+  computeAverageEntryPrice,
+  recalculateDcaTpSl,
+  registerDcaPlan,
+  listActiveDcaPlans,
+  updateDcaPlan
+} from './blofin-dca.js';
 
 export const BLOFIN_EXECUTOR_VERSION = 'V1.5 Partial-Sync + Idempotent + Hedge-Safe';
 
@@ -90,7 +99,9 @@ export function blofinConfig(modeOverride = null) {
     leverage: runtime.leverage,
     marginUsdt: runtime.marginUsdt,
     marginReserveUsdt: numEnv('BLOFIN_MARGIN_RESERVE_USDT', 0.50, 0, 1000),
-    marginMode: String(process.env.BLOFIN_MARGIN_MODE || 'cross').toLowerCase(),
+    marginMode: ['cross', 'isolated'].includes(String(runtime.marginMode || '').toLowerCase())
+      ? String(runtime.marginMode).toLowerCase()
+      : String(process.env.BLOFIN_MARGIN_MODE || 'cross').toLowerCase(),
     maxOpenPositions: runtime.maxOpenPositions,
     stocksEnabled: boolEnv('BLOFIN_STOCKS_ENABLED', true),
     minAiConfidence: numEnv('BLOFIN_MIN_AI_CONFIDENCE', 75, 0, 100),
@@ -1535,4 +1546,463 @@ export async function updateBlofinTpSl(instId, {
     error: ok ? null : extractBlofinError(created),
     reason: ok ? null : extractBlofinError(created)
   };
+}
+
+
+export async function getBlofinPendingOrders(instId = null) {
+  const cfg = blofinConfig();
+  if (!cfg.hasCredentials) {
+    return { ok: false, orders: [], reason: 'credenciais BloFin não configuradas' };
+  }
+  const qs = instId ? `?instId=${encodeURIComponent(instId)}` : '';
+  const algoQs = instId
+    ? `?instId=${encodeURIComponent(instId)}&orderType=trigger`
+    : '?orderType=trigger';
+
+  const [pendingRes, algoRes, tpslRes] = await Promise.all([
+    blofinRequest('GET', `/api/v1/trade/orders-pending${qs}`),
+    blofinRequest('GET', `/api/v1/trade/orders-algo-pending${algoQs}`),
+    blofinRequest('GET', `/api/v1/trade/orders-tpsl-pending${qs}`)
+  ]);
+
+  if (!pendingRes.ok || !Array.isArray(pendingRes.data)) {
+    return { ok: false, orders: [], reason: `falha ao consultar ordens pendentes: ${extractBlofinError(pendingRes)}` };
+  }
+  if (!algoRes.ok || !Array.isArray(algoRes.data)) {
+    return { ok: false, orders: [], reason: `falha ao consultar ordens algo pendentes: ${extractBlofinError(algoRes)}` };
+  }
+  if (!tpslRes.ok || !Array.isArray(tpslRes.data)) {
+    return { ok: false, orders: [], reason: `falha ao consultar ordens TP/SL pendentes: ${extractBlofinError(tpslRes)}` };
+  }
+
+  const orders = [
+    ...pendingRes.data.map(o => ({ ...o, _kind: 'limit' })),
+    ...algoRes.data.map(o => ({ ...o, _kind: 'algo' })),
+    ...tpslRes.data.map(o => ({ ...o, _kind: 'tpsl' }))
+  ];
+  return { ok: true, orders, count: orders.length };
+}
+
+export async function canChangeBlofinMarginMode(targetMode, instId = null) {
+  const normalized = String(targetMode || '').trim().toLowerCase();
+  if (!['cross', 'isolated'].includes(normalized)) {
+    return { ok: false, reason: 'Modo inválido. Use cross ou isolated.' };
+  }
+  const cfg = blofinConfig();
+  if (!cfg.hasCredentials) {
+    return { ok: false, reason: `Credenciais BloFin (${cfg.mode}) não configuradas.` };
+  }
+
+  const posRes = await fetchNormalizedBlofinPositions(instId, cfg);
+  if (!posRes.ok) {
+    return {
+      ok: false,
+      reason: `Não foi possível confirmar posições abertas na BloFin (${cfg.mode}): ${posRes.reason}`
+    };
+  }
+  if (posRes.positions.length > 0) {
+    const pairs = [...new Set(posRes.positions.map(p => p.instId))].join(', ');
+    return {
+      ok: false,
+      openPositions: posRes.positions.length,
+      reason: `Troca bloqueada: há ${posRes.positions.length} posição(ões) aberta(s) (${pairs}). Feche-as antes de mudar para ${normalized.toUpperCase()}.`
+    };
+  }
+
+  const pendingRes = await getBlofinPendingOrders(instId);
+  if (!pendingRes.ok) {
+    return {
+      ok: false,
+      reason: `Não foi possível confirmar ordens pendentes na BloFin (${cfg.mode}): ${pendingRes.reason}`
+    };
+  }
+  if (pendingRes.count > 0) {
+    const pairs = [...new Set(pendingRes.orders.map(o => o.instId).filter(Boolean))].join(', ') || 'conta';
+    return {
+      ok: false,
+      pendingOrders: pendingRes.count,
+      reason: `Troca bloqueada: há ${pendingRes.count} ordem(ns) pendente(s) (${pairs}). Cancele-as antes de mudar para ${normalized.toUpperCase()}.`
+    };
+  }
+
+  return { ok: true, mode: cfg.mode, marginMode: normalized, instId: instId || null };
+}
+
+export async function executeBlofinDcaOrder(signal, options = {}) {
+  const dcaCfg = getDcaConfig();
+  if (!dcaCfg.enabled) {
+    return executeBlofinOrder(signal, options);
+  }
+
+  const cfg = blofinConfig();
+  if (!cfg.enabled) {
+    return { ok: false, reason: 'executor BloFin desabilitado no .env' };
+  }
+  if (!cfg.hasCredentials) {
+    return { ok: false, reason: `credenciais BloFin ${cfg.mode} não configuradas` };
+  }
+
+  const rawSymbol = String(signal?.symbol || signal?.dataSymbol || '').toUpperCase();
+  const instId = formatBlofinInstId(rawSymbol);
+  const side = String(signal?.side || '').toUpperCase();
+  if (!['LONG', 'SHORT'].includes(side)) {
+    return { ok: false, reason: 'lado da ordem inválido; use LONG ou SHORT' };
+  }
+  const isLong = side === 'LONG';
+  const entryPrice = Number(signal?.entry || signal?.t5?.price || 0);
+  const stopLoss = Number(signal?.quickScalpStopReference || signal?.stop || 0);
+  const takeProfit = Number(signal?.quickScalpTargetReference || signal?.tp1 || signal?.tp2 || 0);
+  const atr = Number(signal?.atr || signal?.t5?.atr || 0);
+
+  if (entryPrice <= 0) {
+    return { ok: false, reason: 'preço de entrada inválido' };
+  }
+
+  await refreshBlofinInstruments();
+  if (instrumentsCache.size > 0 && !instrumentsCache.has(instId)) {
+    const reason = cfg.isDemo
+      ? `Par ${instId} não está disponível na Sandbox DEMO da BloFin`
+      : `Par ${instId} não encontrado nos instrumentos perpétuos da BloFin`;
+    return { ok: false, instId, mode: cfg.mode, error: reason, reason };
+  }
+
+  const isStock = isEquitySymbol(rawSymbol);
+  if (isStock && !cfg.stocksEnabled) {
+    return { ok: false, reason: 'negociação de ações tokenizadas desativada em BLOFIN_STOCKS_ENABLED' };
+  }
+
+  const inst = instrumentsCache.get(instId) || {
+    contractValue: isStock ? 0.01 : (instId.startsWith('BTC') ? 0.001 : 1),
+    lotSize: 1,
+    minSize: 1,
+    tickSize: 0.01,
+    maxLeverage: isStock ? 20 : 50
+  };
+
+  const accountBalance = await getBlofinFuturesBalance(cfg);
+  if (!accountBalance.ok || !Number.isFinite(accountBalance.availableUsdt)) {
+    return { ok: false, instId, reason: `saldo disponível não confirmado: ${accountBalance.message || 'consulta indisponível'}` };
+  }
+
+  const appliedLeverage = Math.min(cfg.leverage, inst.maxLeverage);
+  const tradeKey = String(options.tradeKey || `${instId}:${side}:${Date.now()}`);
+  const plan = planDcaLots({
+    totalMarginUsdt: cfg.marginUsdt,
+    leverage: appliedLeverage,
+    entryPrice,
+    side,
+    atr,
+    instrument: inst,
+    availableUsdt: accountBalance.availableUsdt,
+    marginReserveUsdt: cfg.marginReserveUsdt,
+    config: dcaCfg,
+    tradeKey
+  });
+
+  if (!plan.ok && plan.fallbackToNormal) {
+    console.warn(`[blofin-dca] ${instId}: fallback para entrada normal — ${plan.reason}`);
+    const fallbackRes = await executeBlofinOrder(signal, options);
+    return {
+      ...fallbackRes,
+      dcaFallback: true,
+      dcaFallbackReason: plan.reason
+    };
+  }
+
+  const positionsResponse = await fetchNormalizedBlofinPositions(null, cfg);
+  if (!positionsResponse.ok) {
+    return { ok: false, instId, reason: 'não foi possível confirmar posições atuais da BloFin para DCA' };
+  }
+  const positionModeDetails = await getBlofinPositionModeDetails();
+  const posMode = positionModeDetails.positionMode;
+  if (!['net_mode', 'long_short_mode'].includes(posMode)) {
+    return { ok: false, instId, reason: 'não foi possível confirmar o modo de posição da BloFin para DCA' };
+  }
+  const sameInst = positionsResponse.positions.filter(p => p.instId === instId);
+  const conflict = posMode === 'net_mode'
+    ? sameInst.length > 0
+    : sameInst.some(p => p.side === side);
+  if (conflict) {
+    return { ok: false, instId, reason: `já existe posição ${posMode === 'net_mode' ? '' : `${side} `}aberta em ${instId}; DCA não enviado` };
+  }
+  if (positionsResponse.positions.length >= cfg.maxOpenPositions) {
+    return { ok: false, instId, reason: `limite máximo de posições (${positionsResponse.positions.length}/${cfg.maxOpenPositions}) atingido na BloFin` };
+  }
+
+  const isNetMode = posMode === 'net_mode';
+  const positionSide = isNetMode ? 'net' : (isLong ? 'long' : 'short');
+  const orderSide = isLong ? 'buy' : 'sell';
+
+  try {
+    await blofinRequest('POST', '/api/v1/account/set-leverage', {
+      instId,
+      leverage: String(appliedLeverage),
+      marginMode: cfg.marginMode,
+      positionSide: isLong ? 'long' : 'short'
+    });
+  } catch {}
+
+  // Lote 1 (40%, a mercado) — com checagem idempotente
+  const lot1 = plan.lots[0];
+  const prior1 = await findOrderByClientId(instId, lot1.clientOrderId);
+  let res1;
+  if (prior1.ok && prior1.order) {
+    lot1.orderId = prior1.summary?.orderId || prior1.order.orderId || null;
+    lot1.filledContracts = prior1.summary?.filledContracts || lot1.contracts;
+    lot1.avgFillPrice = Number(prior1.order.averagePrice || lot1.price);
+    lot1.status = lot1.filledContracts > 0 ? 'FILLED' : 'PENDING';
+    res1 = { ok: true, alreadyExecuted: true, data: prior1.order };
+  } else {
+    const payload1 = {
+      instId,
+      marginMode: cfg.marginMode,
+      side: orderSide,
+      orderType: 'market',
+      size: lot1.formattedSize,
+      positionSide,
+      clientOrderId: lot1.clientOrderId
+    };
+    res1 = await blofinRequest('POST', '/api/v1/trade/order', payload1);
+    if (!responseBusinessOk(res1)) {
+      return {
+        ok: false,
+        instId,
+        mode: cfg.mode,
+        dca: true,
+        error: extractBlofinError(res1),
+        reason: `Falha no Lote 1 (40%) do DCA: ${extractBlofinError(res1)}`
+      };
+    }
+    const item1 = responseItem(res1);
+    lot1.orderId = item1?.orderId || null;
+    lot1.filledContracts = lot1.contracts;
+    lot1.avgFillPrice = Number(item1?.averagePrice || lot1.price);
+    lot1.status = 'FILLED';
+  }
+
+  let linkedPosition = null;
+  const afterOpen = await fetchNormalizedBlofinPositions(instId, cfg);
+  if (afterOpen.ok) {
+    const sameSide = afterOpen.positions.filter(p => p.side === side);
+    if (sameSide.length === 1) linkedPosition = sameSide[0];
+  }
+  if (linkedPosition?.avgPrice > 0) {
+    lot1.avgFillPrice = linkedPosition.avgPrice;
+  }
+
+  // Proteção inicial global (TP/SL baseado no preço preenchido do Lote 1)
+  const initialTpSl = recalculateDcaTpSl({
+    side,
+    avgEntryPrice: lot1.avgFillPrice || entryPrice,
+    originalEntryPrice: entryPrice,
+    originalTakeProfit: takeProfit,
+    originalStopLoss: stopLoss,
+    tickSize: inst.tickSize
+  });
+
+  let protectionConfirmed = false;
+  if (initialTpSl.takeProfit > 0 || initialTpSl.stopLoss > 0) {
+    const tpslRes = await updateBlofinTpSl(instId, {
+      takeProfit: initialTpSl.takeProfit,
+      stopLoss: initialTpSl.stopLoss,
+      side,
+      positionId: linkedPosition?.positionId || null
+    });
+    protectionConfirmed = Boolean(tpslRes.ok && initialTpSl.stopLoss > 0);
+  }
+
+  if (initialTpSl.stopLoss > 0 && !protectionConfirmed) {
+    const emergencyClose = await closeBlofinPosition(instId, {
+      side,
+      positionId: linkedPosition?.positionId || null,
+      clientOrderId: stableRequestId('E', `${tradeKey}:${instId}:${side}`)
+    });
+    return {
+      ok: false,
+      instId,
+      mode: cfg.mode,
+      dca: true,
+      emergencyClosed: Boolean(emergencyClose.ok),
+      reason: 'DCA Lote 1 aberto, mas não confirmou stop loss global; encerrado por segurança.'
+    };
+  }
+
+  // Lotes 2 e 3 (30% / 30%, ordens limite idempotentes)
+  const limitErrors = [];
+  for (const idx of [1, 2]) {
+    const lot = plan.lots[idx];
+    const prior = await findOrderByClientId(instId, lot.clientOrderId);
+    if (prior.ok && prior.order) {
+      lot.orderId = prior.summary?.orderId || prior.order.orderId || null;
+      lot.status = prior.summary?.filledContracts > 0 ? 'FILLED' : 'PLACED';
+      if (prior.summary?.filledContracts > 0) {
+        lot.filledContracts = prior.summary.filledContracts;
+        lot.avgFillPrice = Number(prior.order.averagePrice || lot.price);
+      }
+      continue;
+    }
+    const payload = {
+      instId,
+      marginMode: cfg.marginMode,
+      side: orderSide,
+      orderType: 'limit',
+      price: String(lot.price),
+      size: lot.formattedSize,
+      positionSide,
+      clientOrderId: lot.clientOrderId
+    };
+    const res = await blofinRequest('POST', '/api/v1/trade/order', payload);
+    if (responseBusinessOk(res)) {
+      const item = responseItem(res);
+      lot.orderId = item?.orderId || null;
+      lot.status = 'PLACED';
+    } else {
+      lot.status = 'FAILED';
+      limitErrors.push(`Lote ${lot.lotIndex}: ${extractBlofinError(res)}`);
+    }
+  }
+
+  const savedPlan = registerDcaPlan({
+    tradeKey,
+    instId,
+    side,
+    positionId: linkedPosition?.positionId || null,
+    mode: cfg.mode,
+    effectiveMode: plan.effectiveMode,
+    originalEntryPrice: entryPrice,
+    originalTakeProfit: takeProfit,
+    originalStopLoss: stopLoss,
+    tickSize: inst.tickSize || 0,
+    avgEntryPrice: lot1.avgFillPrice || entryPrice,
+    lastTp: initialTpSl.takeProfit,
+    lastSl: initialTpSl.stopLoss,
+    lots: plan.lots,
+    active: true,
+    createdAt: Date.now()
+  });
+
+  blofinExecutionHistory.unshift({
+    id: lot1.orderId || `DCA_${Date.now()}`,
+    timestamp: Date.now(),
+    instId,
+    assetClass: isStock ? 'Stock' : 'Crypto',
+    side,
+    entryPrice: savedPlan.avgEntryPrice,
+    stopLoss: initialTpSl.stopLoss,
+    takeProfit: initialTpSl.takeProfit,
+    contracts: plan.totalContracts,
+    positionId: linkedPosition?.positionId || null,
+    positionLinked: Boolean(linkedPosition),
+    protectionConfirmed,
+    notionalUsdt: plan.totalNotionalUsdt,
+    marginUsdt: plan.totalMarginUsdt,
+    leverage: appliedLeverage,
+    mode: cfg.mode,
+    score: Number(signal?.score || 0),
+    aiConfidence: Number(signal?.ai?.confidence || 0),
+    success: true,
+    dca: true,
+    error: limitErrors.length ? limitErrors.join(' | ') : null
+  });
+  if (blofinExecutionHistory.length > 50) blofinExecutionHistory.pop();
+
+  return {
+    ok: true,
+    dca: true,
+    dcaPlan: savedPlan,
+    dcaLimitErrors: limitErrors,
+    instId,
+    mode: cfg.mode,
+    isStock,
+    contracts: lot1.contracts,
+    totalPlannedContracts: plan.totalContracts,
+    positionId: linkedPosition?.positionId || null,
+    positionLinked: Boolean(linkedPosition),
+    protectionConfirmed,
+    notional: lot1.notionalUsdt,
+    marginRequired: lot1.marginUsdt,
+    entryPrice: savedPlan.avgEntryPrice,
+    stopLoss: initialTpSl.stopLoss,
+    takeProfit: initialTpSl.takeProfit
+  };
+}
+
+export async function syncBlofinDcaPlans() {
+  const activePlans = listActiveDcaPlans();
+  if (!activePlans.length) return [];
+  const cfg = blofinConfig();
+  if (!cfg.enabled || !cfg.hasCredentials) return [];
+
+  const events = [];
+  const posRes = await fetchNormalizedBlofinPositions(null, cfg);
+  if (!posRes.ok) return [];
+
+  for (const plan of activePlans) {
+    const pos = posRes.positions.find(p =>
+      p.instId === plan.instId &&
+      p.side === plan.side &&
+      (!plan.positionId || !p.positionId || String(p.positionId) === String(plan.positionId))
+    );
+
+    if (!pos) {
+      updateDcaPlan(plan.tradeKey, current => ({ ...current, active: false, closedAt: Date.now() }));
+      events.push({ tradeKey: plan.tradeKey, instId: plan.instId, type: 'CLOSED' });
+      continue;
+    }
+
+    let changed = false;
+    const nextLots = plan.lots.map(l => ({ ...l }));
+    for (const lot of nextLots) {
+      if (lot.status !== 'PLACED') continue;
+      const found = await findOrderByClientId(plan.instId, lot.clientOrderId);
+      if (found.ok && found.summary?.filledContracts > 0) {
+        lot.status = 'FILLED';
+        lot.filledContracts = found.summary.filledContracts;
+        lot.avgFillPrice = Number(found.order?.averagePrice || lot.price);
+        changed = true;
+      } else if (found.ok && found.summary?.rejected) {
+        lot.status = 'CANCELLED';
+      }
+    }
+
+    if (changed) {
+      const avgPrice = pos.avgPrice > 0
+        ? pos.avgPrice
+        : computeAverageEntryPrice(nextLots);
+      const recalc = recalculateDcaTpSl({
+        side: plan.side,
+        avgEntryPrice: avgPrice,
+        originalEntryPrice: plan.originalEntryPrice,
+        originalTakeProfit: plan.originalTakeProfit,
+        originalStopLoss: plan.originalStopLoss,
+        tickSize: plan.tickSize || 0
+      });
+      const tpSlRes = await updateBlofinTpSl(plan.instId, {
+        takeProfit: recalc.takeProfit,
+        stopLoss: recalc.stopLoss,
+        side: plan.side,
+        positionId: pos.positionId || plan.positionId || null
+      });
+      const allDone = nextLots.every(l => ['FILLED', 'CANCELLED', 'FAILED'].includes(l.status));
+      updateDcaPlan(plan.tradeKey, current => ({
+        ...current,
+        positionId: pos.positionId || current.positionId,
+        avgEntryPrice: avgPrice,
+        lastTp: recalc.takeProfit,
+        lastSl: recalc.stopLoss,
+        lots: nextLots,
+        active: !allDone
+      }));
+      events.push({
+        tradeKey: plan.tradeKey,
+        instId: plan.instId,
+        type: 'RECALCULATED',
+        avgPrice,
+        takeProfit: recalc.takeProfit,
+        stopLoss: recalc.stopLoss,
+        ok: Boolean(tpSlRes.ok)
+      });
+    }
+  }
+  return events;
 }

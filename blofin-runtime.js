@@ -9,6 +9,20 @@ function envNumber(name, fallback) {
   return Number.isFinite(value) ? value : fallback;
 }
 
+function envBool(name, fallback = false) {
+  const raw = process.env[name];
+  if (raw == null || raw === '') return fallback;
+  return String(raw).toLowerCase() === 'true';
+}
+
+function parseBool(value) {
+  if (typeof value === 'boolean') return { ok: true, value };
+  const s = String(value ?? '').trim().toLowerCase();
+  if (['true', '1', 'on', 'yes'].includes(s)) return { ok: true, value: true };
+  if (['false', '0', 'off', 'no'].includes(s)) return { ok: true, value: false };
+  return { ok: false };
+}
+
 function runtimePath() {
   if (process.env.BLOFIN_RUNTIME_STATE_PATH) {
     return path.resolve(process.env.BLOFIN_RUNTIME_STATE_PATH);
@@ -20,12 +34,32 @@ function runtimePath() {
   return path.join(baseDir, 'blofin-runtime-state.json');
 }
 
+export function getBlofinRuntimeStatePath() {
+  return runtimePath();
+}
+
 function defaults() {
+  const rawMarginMode = String(process.env.BLOFIN_MARGIN_MODE || 'cross').toLowerCase();
+  const marginMode = ['cross', 'isolated'].includes(rawMarginMode) ? rawMarginMode : 'cross';
+  const rawDcaMode = String(process.env.BLOFIN_DCA_STEP_MODE || 'pct').toLowerCase();
+  const dcaMode = ['atr', 'pct'].includes(rawDcaMode) ? rawDcaMode : 'pct';
+
   return {
     mode: String(process.env.BLOFIN_DEMO ?? 'true').toLowerCase() === 'false' ? 'LIVE' : 'DEMO',
+    marginMode,
     leverage: Math.trunc(Math.max(1, Math.min(50, envNumber('BLOFIN_LEVERAGE', 5)))),
     marginUsdt: Math.max(1, Math.min(10000, envNumber('BLOFIN_MARGIN_USDT', 12))),
-    maxOpenPositions: Math.trunc(Math.max(1, Math.min(20, envNumber('BLOFIN_MAX_OPEN_POSITIONS', 4))))
+    maxOpenPositions: Math.trunc(Math.max(1, Math.min(20, envNumber('BLOFIN_MAX_OPEN_POSITIONS', 4)))),
+    maxTradesPerDay: Math.trunc(Math.max(1, Math.min(100, envNumber('PAPER_MAX_TRADES_PER_DAY', 10)))),
+    lossBrakeEnabled: envBool('PAPER_LOSS_BRAKE_ENABLED', false),
+    sideProbationEnabled: envBool('PAPER_SIDE_PROBATION_ENABLED', false),
+    performanceGuardEnabled: envBool('PAPER_PERFORMANCE_GUARD_ENABLED', false),
+    dcaEnabled: envBool('BLOFIN_DCA_ENABLED', false),
+    dcaMode,
+    dcaStepPct1: Math.max(0.05, Math.min(20, envNumber('BLOFIN_DCA_STEP_PCT_1', 0.6))),
+    dcaStepPct2: Math.max(0.1, Math.min(30, envNumber('BLOFIN_DCA_STEP_PCT_2', 1.2))),
+    dcaStepAtr1: Math.max(0.1, Math.min(10, envNumber('BLOFIN_DCA_STEP_ATR_1', 0.5))),
+    dcaStepAtr2: Math.max(0.2, Math.min(15, envNumber('BLOFIN_DCA_STEP_ATR_2', 1.0)))
   };
 }
 
@@ -54,6 +88,13 @@ export function normalizeBlofinRuntimePatch(patch = {}) {
     if (!['DEMO', 'LIVE'].includes(mode)) return { ok: false, reason: 'modo deve ser DEMO ou LIVE' };
     value.mode = mode;
   }
+  if (Object.hasOwn(patch, 'marginMode')) {
+    const marginMode = String(patch.marginMode).trim().toLowerCase();
+    if (!['cross', 'isolated'].includes(marginMode)) {
+      return { ok: false, reason: 'marginMode deve ser cross ou isolated' };
+    }
+    value.marginMode = marginMode;
+  }
   if (Object.hasOwn(patch, 'leverage')) {
     const n = Number(patch.leverage);
     if (!Number.isInteger(n) || n < 1 || n > 50) return { ok: false, reason: 'alavancagem deve ser um número inteiro entre 1 e 50' };
@@ -68,6 +109,55 @@ export function normalizeBlofinRuntimePatch(patch = {}) {
     const n = Number(patch.maxOpenPositions);
     if (!Number.isInteger(n) || n < 1 || n > 20) return { ok: false, reason: 'limite de posições deve ser um inteiro entre 1 e 20' };
     value.maxOpenPositions = n;
+  }
+  if (Object.hasOwn(patch, 'maxTradesPerDay')) {
+    const n = Number(patch.maxTradesPerDay);
+    if (!Number.isInteger(n) || n < 1 || n > 100) {
+      return { ok: false, reason: 'limite diário de trades deve ser um inteiro entre 1 e 100' };
+    }
+    value.maxTradesPerDay = n;
+  }
+  for (const key of ['lossBrakeEnabled', 'sideProbationEnabled', 'performanceGuardEnabled', 'dcaEnabled']) {
+    if (Object.hasOwn(patch, key)) {
+      const b = parseBool(patch[key]);
+      if (!b.ok) return { ok: false, reason: `${key} deve ser true/false ou on/off` };
+      value[key] = b.value;
+    }
+  }
+  if (Object.hasOwn(patch, 'dcaMode')) {
+    const dcaMode = String(patch.dcaMode).trim().toLowerCase();
+    if (!['atr', 'pct'].includes(dcaMode)) {
+      return { ok: false, reason: 'dcaMode deve ser atr ou pct' };
+    }
+    value.dcaMode = dcaMode;
+  }
+  if (Object.hasOwn(patch, 'dcaStepPct1')) {
+    const n = Number(patch.dcaStepPct1);
+    if (!Number.isFinite(n) || n < 0.05 || n > 20) {
+      return { ok: false, reason: 'dcaStepPct1 deve ficar entre 0.05 e 20%' };
+    }
+    value.dcaStepPct1 = Number(n.toFixed(4));
+  }
+  if (Object.hasOwn(patch, 'dcaStepPct2')) {
+    const n = Number(patch.dcaStepPct2);
+    if (!Number.isFinite(n) || n < 0.1 || n > 30) {
+      return { ok: false, reason: 'dcaStepPct2 deve ficar entre 0.1 e 30%' };
+    }
+    value.dcaStepPct2 = Number(n.toFixed(4));
+  }
+  if (Object.hasOwn(patch, 'dcaStepAtr1')) {
+    const n = Number(patch.dcaStepAtr1);
+    if (!Number.isFinite(n) || n < 0.1 || n > 10) {
+      return { ok: false, reason: 'dcaStepAtr1 deve ficar entre 0.1 e 10 ATR' };
+    }
+    value.dcaStepAtr1 = Number(n.toFixed(4));
+  }
+  if (Object.hasOwn(patch, 'dcaStepAtr2')) {
+    const n = Number(patch.dcaStepAtr2);
+    if (!Number.isFinite(n) || n < 0.2 || n > 15) {
+      return { ok: false, reason: 'dcaStepAtr2 deve ficar entre 0.2 e 15 ATR' };
+    }
+    value.dcaStepAtr2 = Number(n.toFixed(4));
   }
   if (!Object.keys(value).length) return { ok: false, reason: 'nenhuma configuração reconhecida' };
   return { ok: true, value };

@@ -43,6 +43,9 @@ import {
   testBlofinAccount,
   getBlofinPositions,
   executeBlofinOrder,
+  executeBlofinDcaOrder,
+  syncBlofinDcaPlans,
+  canChangeBlofinMarginMode,
   closeBlofinPosition,
   closeBlofinPositionPartial,
   updateBlofinTpSl,
@@ -50,7 +53,8 @@ import {
   blofinExecutionHistory,
   validateBlofinMode
 } from './blofin-executor.js';
-import { updateBlofinRuntimeSettings } from './blofin-runtime.js';
+import { getBlofinRuntimeSettings, updateBlofinRuntimeSettings } from './blofin-runtime.js';
+import { getDcaConfig, formatDcaConfigText } from './blofin-dca.js';
 import {
   paperConfig,
   paperEligibilityPreview,
@@ -3843,7 +3847,7 @@ async function processConfirmedEntrySnapshots(
             quickScalpStopReference: paperOpen.position.quickScalpStopReference
           } : {})
         };
-        executeBlofinOrder(blofinSignal).then(res => {
+        executeBlofinDcaOrder(blofinSignal, { tradeKey: paperOpen?.position?.id || null }).then(res => {
           if (paperOpen?.position?.id) {
             const linkStatus = res.ok && res.positionLinked && res.protectionConfirmed
               ? 'LINKED'
@@ -3855,9 +3859,12 @@ async function processConfirmedEntrySnapshots(
               reason: res.reason || res.error || (linkStatus === 'UNCERTAIN' ? 'ordem enviada, mas vínculo com a posição ainda não confirmado' : '')
             });
           }
+          if (res.dcaFallback) {
+            notify(`ℹ️ <b>BLOFIN DCA — FALLBACK PARA ENTRADA NORMAL</b>\nPar: <b>${escapeTelegramHtml(res.instId)}</b>\nMotivo: <code>${escapeTelegramHtml(res.dcaFallbackReason || 'lote abaixo do minimo')}</code>`);
+          }
           if (res.ok) {
             notify(
-              `🟢 <b>BLOFIN ${res.mode} — ORDEM EXECUTADA</b>\n` +
+              `🟢 <b>BLOFIN ${res.mode} — ${res.dca ? 'ORDEM DCA (3 LOTES)' : 'ORDEM EXECUTADA'}</b>\n` +
               `Par: <b>${res.instId}</b> · ${signal.side}\n` +
               `Tipo: ${res.isStock ? 'Ação Tokenizada' : 'Criptomoeda'}\n` +
               `Contratos: <b>${res.contracts}</b> (~${res.notional} USDT)\n` +
@@ -4007,6 +4014,15 @@ async function doScan({
 
     // SINCRONIZAÇÃO PAPER → BLOFIN. Parciais são processadas antes dos fechamentos finais.
     if (blofinConfig().hasCredentials && blofinConfig().enabled) {
+      if (getDcaConfig().enabled) {
+        syncBlofinDcaPlans().then(dcaEvents => {
+          for (const ev of dcaEvents) {
+            if (ev.type === 'RECALCULATED') {
+              notify(`🔄 <b>BLOFIN DCA — TP/SL RECALCULADO</b>\nPar: <b>${escapeTelegramHtml(ev.instId)}</b>\nPreço médio: <b>${ev.avgPrice}</b>\nNovo TP: ${ev.takeProfit} · Novo SL: ${ev.stopLoss} (${ev.ok ? 'OK' : 'FALHA'})`);
+            }
+          }
+        }).catch(err => console.warn('[blofin-dca] sync aviso:', err?.message || err));
+      }
       const partialPositionIds = new Map();
       const handledClosedPaperIds = new Set();
       const closedThisCycle = new Set(
@@ -4625,7 +4641,7 @@ async function doScan({
               quickScalpStopReference: paperOpen.position.quickScalpStopReference
             } : {})
           };
-          executeBlofinOrder(blofinSignal).then(res => {
+          executeBlofinDcaOrder(blofinSignal, { tradeKey: paperOpen?.position?.id || null }).then(res => {
             if (paperOpen?.position?.id) {
               const linkStatus = res.ok && res.positionLinked && res.protectionConfirmed
                 ? 'LINKED'
@@ -4637,9 +4653,12 @@ async function doScan({
                 reason: res.reason || res.error || (linkStatus === 'UNCERTAIN' ? 'ordem enviada, mas vínculo com a posição ainda não confirmado' : '')
               });
             }
+            if (res.dcaFallback) {
+              notify(`ℹ️ <b>BLOFIN DCA — FALLBACK PARA ENTRADA NORMAL</b>\nPar: <b>${escapeTelegramHtml(res.instId)}</b>\nMotivo: <code>${escapeTelegramHtml(res.dcaFallbackReason || 'lote abaixo do minimo')}</code>`);
+            }
             if (res.ok) {
               notify(
-                `🟢 <b>BLOFIN ${res.mode} — ORDEM EXECUTADA</b>\n` +
+                `🟢 <b>BLOFIN ${res.mode} — ${res.dca ? 'ORDEM DCA (3 LOTES)' : 'ORDEM EXECUTADA'}</b>\n` +
                 `Par: <b>${res.instId}</b> · ${signal.side}\n` +
                 `Tipo: ${res.isStock ? 'Ação Tokenizada' : 'Criptomoeda'}\n` +
                 `Contratos: <b>${res.contracts}</b> (~${res.notional} USDT)\n` +
@@ -5129,9 +5148,12 @@ function blofinRuntimeSummary() {
   return [
     '<b>CONFIGURACOES ATUAIS</b>',
     `Modo BloFin: <b>${c.mode}</b> | credenciais ${c.hasCredentials ? 'configuradas' : 'ausentes'}`,
+    `Modo de margem BloFin: <b>${String(c.marginMode || 'cross').toUpperCase()}</b>`,
     `Alavancagem BloFin: <b>${c.leverage}x</b>`,
     `Margem por nova ordem BloFin: <b>${c.marginUsdt.toFixed(2)} USDT</b>`,
     `Limite de posicoes simultaneas BloFin: <b>${c.maxOpenPositions}</b>`,
+    `Cap diario de trades (Paper/Sinais + BloFin): <b>${paperConfig().maxTradesPerDay}</b>`,
+    `DCA 3 lotes (40/30/30): <b>${getDcaConfig().enabled ? 'ON' : 'OFF'}</b> (${getDcaConfig().mode.toUpperCase()})`,
     `PAPER: ${p.enabled ? 'ON' : 'OFF'} | LONG ${p.longEnabled ? 'ON' : 'OFF'} | SHORT ${p.shortEnabled ? 'ON' : 'OFF'} | posicoes PAPER abertas ${p.openPositions}`, 
     '',
     '<i>Alavancagem, margem e limite afetam somente novas ordens BloFin. Posicoes abertas e configuracoes PAPER nao mudam.</i>'
@@ -5152,7 +5174,7 @@ async function handleMessage(msg) {
     await sendMessage(cfg.token, activeChatId, 'Comando restrito ao administrador. Configure TELEGRAM_CHAT_ID no Render com o ID deste chat.');
     return;
   }
-  const protectedCommands = new Set(['/mode', '/demo', '/real', '/confirmdemo', '/confirmreal', '/leverage', '/margin', '/maxpos', '/config']);
+  const protectedCommands = new Set(['/mode', '/demo', '/real', '/confirmdemo', '/confirmreal', '/leverage', '/margin', '/maxpos', '/config', '/bmode', '/bcap', '/bguards', '/bdca']);
   if (protectedCommands.has(commandToken)) {
     if (!cfg.chatId || String(msg.chat.id) !== String(cfg.chatId)) {
       await sendMessage(cfg.token, activeChatId, 'Comando restrito ao administrador. Configure TELEGRAM_CHAT_ID no Render com o ID deste chat.');
@@ -5189,6 +5211,99 @@ async function handleMessage(msg) {
       } catch (error) {
         await sendMessage(cfg.token, activeChatId, `Falha ao validar a troca de modo: ${String(error?.message || error).replace(/[<>&]/g, '')}`);
       }
+      return;
+    }
+    if (commandToken === '/bmode') {
+      const target = String(arg || '').trim().toLowerCase();
+      if (!['cross', 'isolated'].includes(target)) {
+        const cur = String(blofinConfig().marginMode || 'cross').toUpperCase();
+        await sendMessage(cfg.token, activeChatId, `Modo de margem atual: <b>${cur}</b>\nUso: <code>/bmode cross</code> ou <code>/bmode isolated</code>`);
+        return;
+      }
+      const check = await canChangeBlofinMarginMode(target);
+      if (!check.ok) {
+        await sendMessage(cfg.token, activeChatId, `BLOQUEADO: ${escapeTelegramHtml(check.reason)}`);
+        return;
+      }
+      const saved = updateBlofinRuntimeSettings({ marginMode: target });
+      if (!saved.ok) {
+        await sendMessage(cfg.token, activeChatId, `Erro ao salvar marginMode: ${escapeTelegramHtml(saved.reason)}`);
+        return;
+      }
+      await sendMessage(cfg.token, activeChatId, `Salvo. Modo de margem BloFin alterado para <b>${target.toUpperCase()}</b> (persistido para restarts no Render).`);
+      return;
+    }
+    if (commandToken === '/bcap') {
+      const cap = Number(arg);
+      if (!arg || !Number.isInteger(cap) || cap < 1 || cap > 100) {
+        await sendMessage(cfg.token, activeChatId, `Cap diario atual: <b>${paperConfig().maxTradesPerDay}</b> trades/dia\nUso: <code>/bcap 20</code> (inteiro entre 1 e 100)\n<i>Afeta Paper/Sinais e, por consequencia, as novas entradas do executor BloFin.</i>`);
+        return;
+      }
+      const saved = updateBlofinRuntimeSettings({ maxTradesPerDay: cap });
+      if (!saved.ok) {
+        await sendMessage(cfg.token, activeChatId, `Configuracao invalida: ${escapeTelegramHtml(saved.reason)}`);
+        return;
+      }
+      await sendMessage(cfg.token, activeChatId, `Salvo. Limite diario alterado para <b>${cap} trades/dia</b> (persistido).\n<i>Escopo: afeta o gate de Paper/Sinais e, por consequencia, o executor BloFin.</i>`);
+      return;
+    }
+    if (commandToken === '/bguards') {
+      const guardName = String(arg || '').trim().toLowerCase();
+      const guardState = String(parts[2] || '').trim().toLowerCase();
+      const guardMap = {
+        lossbrake: { key: 'lossBrakeEnabled', label: 'Loss Brake' },
+        sideprob: { key: 'sideProbationEnabled', label: 'Side Probation' },
+        perfguard: { key: 'performanceGuardEnabled', label: 'Performance Guard' }
+      };
+      if (!guardName) {
+        const pCfg = paperConfig();
+        await sendMessage(cfg.token, activeChatId, [
+          '<b>GUARDS DE RISCO (RUNTIME)</b>',
+          `Loss Brake: <b>${pCfg.lossBrakeEnabled ? 'ON' : 'OFF'}</b>`,
+          `Performance Guard: <b>${pCfg.performanceGuardEnabled ? 'ON' : 'OFF'}</b>`,
+          `Side Probation: <b>${pCfg.sideProbationEnabled ? 'ON' : 'OFF'}</b>${pCfg.sideProbationEnabled && !pCfg.performanceGuardEnabled ? ' (requer Performance Guard ON)' : ''}`,
+          '',
+          '<i>Uso:</i>',
+          '<code>/bguards lossbrake on|off</code>',
+          '<code>/bguards sideprob on|off</code>',
+          '<code>/bguards perfguard on|off</code>'
+        ].join('\n'));
+        return;
+      }
+      const targetGuard = guardMap[guardName];
+      if (!targetGuard || !['on', 'off'].includes(guardState)) {
+        await sendMessage(cfg.token, activeChatId, 'Uso: <code>/bguards lossbrake|sideprob|perfguard on|off</code>');
+        return;
+      }
+      const enabled = guardState === 'on';
+      const saved = updateBlofinRuntimeSettings({ [targetGuard.key]: enabled });
+      if (!saved.ok) {
+        await sendMessage(cfg.token, activeChatId, `Erro ao salvar guard: ${escapeTelegramHtml(saved.reason)}`);
+        return;
+      }
+      const extraNote = (targetGuard.key === 'sideProbationEnabled' && enabled && !paperConfig().performanceGuardEnabled)
+        ? '\n<i>Aviso: Side Probation so atua quando Performance Guard tambem estiver ON.</i>'
+        : '';
+      await sendMessage(cfg.token, activeChatId, `Salvo. <b>${targetGuard.label}</b>: <b>${enabled ? 'ON' : 'OFF'}</b> (persistido).${extraNote}`);
+      return;
+    }
+    if (commandToken === '/bdca') {
+      const sub = String(arg || '').trim().toLowerCase();
+      if (!sub || sub === 'config') {
+        await sendMessage(cfg.token, activeChatId, formatDcaConfigText(getBlofinRuntimeSettings()));
+        return;
+      }
+      if (sub === 'on' || sub === 'off') {
+        const enabled = sub === 'on';
+        const saved = updateBlofinRuntimeSettings({ dcaEnabled: enabled });
+        if (!saved.ok) {
+          await sendMessage(cfg.token, activeChatId, `Erro ao salvar DCA: ${escapeTelegramHtml(saved.reason)}`);
+          return;
+        }
+        await sendMessage(cfg.token, activeChatId, `Salvo. DCA 3 lotes (40/30/30): <b>${enabled ? 'ON' : 'OFF'}</b> (persistido).\n\n${formatDcaConfigText(saved.value)}`);
+        return;
+      }
+      await sendMessage(cfg.token, activeChatId, 'Uso: <code>/bdca on</code>, <code>/bdca off</code> ou <code>/bdca config</code>');
       return;
     }
     const n = Number(arg);
@@ -5263,6 +5378,10 @@ async function handleMessage(msg) {
       '/leverage 5 - definir alavancagem BloFin\n' +
       '/margin 15 - definir margem BloFin em USDT\n' +
       '/maxpos 3 - definir limite de posicoes BloFin\n' +
+      '/bmode cross|isolated - alternar margem BloFin\n' +
+      '/bcap 20 - limite diario de trades (Paper/Sinais + BloFin)\n' +
+      '/bguards - status e toggle de lossbrake/sideprob/perfguard\n' +
+      '/bdca on|off|config - DCA escalonado 3 lotes (40/30/30)\n' +
       '/paperreset CONFIRM — zerar histórico/banca virtual\n' +
       '/kill — pausar e desarmar executor Hyperliquid\n' +
       '/resume — reativar executor Hyperliquid (continua desarmado)\n' +

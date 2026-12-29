@@ -1,3 +1,4 @@
+import { getBlofinRuntimeSettings } from './blofin-runtime.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -46,6 +47,7 @@ function dayKey(ts = Date.now()) {
 }
 
 export function paperConfig() {
+  const runtime = getBlofinRuntimeSettings();
   return {
     enabled:
       String(process.env.PAPER_TRADING_ENABLED || 'true')
@@ -248,7 +250,9 @@ export function paperConfig() {
       intEnv('PAPER_TARGET_TRADES_MIN', 4, 1, 100),
 
     maxTradesPerDay:
-      intEnv('PAPER_MAX_TRADES_PER_DAY', 10, 1, 100),
+      Number.isInteger(runtime?.maxTradesPerDay)
+        ? Math.max(1, Math.min(100, runtime.maxTradesPerDay))
+        : intEnv('PAPER_MAX_TRADES_PER_DAY', 10, 1, 100),
 
     onePositionPerSymbol:
       String(process.env.PAPER_ONE_POSITION_PER_SYMBOL || 'true')
@@ -386,8 +390,10 @@ export function paperConfig() {
       intEnv('PAPER_SCALP_STALE_CONSECUTIVE_CHECKS', 2, 1, 6),
 
     lossBrakeEnabled:
-      String(process.env.PAPER_LOSS_BRAKE_ENABLED || 'false')
-        .toLowerCase() !== 'false',
+      typeof runtime?.lossBrakeEnabled === 'boolean'
+        ? runtime.lossBrakeEnabled
+        : String(process.env.PAPER_LOSS_BRAKE_ENABLED || 'false')
+            .toLowerCase() !== 'false',
 
     lossBrakeConsecutive:
       intEnv('PAPER_LOSS_BRAKE_CONSECUTIVE', 2, 2, 10),
@@ -403,8 +409,10 @@ export function paperConfig() {
 
     // V1.7.6 PERFORMANCE GUARD
     performanceGuardEnabled:
-      String(process.env.PAPER_PERFORMANCE_GUARD_ENABLED || 'false')
-        .toLowerCase() !== 'false',
+      typeof runtime?.performanceGuardEnabled === 'boolean'
+        ? runtime.performanceGuardEnabled
+        : String(process.env.PAPER_PERFORMANCE_GUARD_ENABLED || 'false')
+            .toLowerCase() !== 'false',
 
     performanceLookback:
       intEnv('PAPER_PERFORMANCE_LOOKBACK', 6, 4, 30),
@@ -454,8 +462,10 @@ export function paperConfig() {
     // Um lado degradado não volta direto ao filtro normal após a pausa.
     // Ele entra em PROBATION até a janela recente recuperar PF + win rate.
     sideProbationEnabled:
-      String(process.env.PAPER_SIDE_PROBATION_ENABLED || 'false')
-        .toLowerCase() !== 'false',
+      typeof runtime?.sideProbationEnabled === 'boolean'
+        ? runtime.sideProbationEnabled
+        : String(process.env.PAPER_SIDE_PROBATION_ENABLED || 'false')
+            .toLowerCase() !== 'false',
 
     sideRecoveryMinProfitFactor:
       numEnv('PAPER_SIDE_RECOVERY_MIN_PF', 0.80, 0, 5),

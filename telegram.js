@@ -1,5 +1,12 @@
 const API = token => `https://api.telegram.org/bot${token}`;
 
+export function escapeTelegramHtml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 function htmlToPlainText(text) {
   return String(text ?? '')
     .replace(/<br\s*\/?>/gi, '\n')
