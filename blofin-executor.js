@@ -9,6 +9,7 @@ import { getBlofinRuntimeSettings } from './blofin-runtime.js';
 import {
   getDcaConfig,
   planDcaLots,
+  roundPriceToTick,
   computeAverageEntryPrice,
   recalculateDcaTpSl,
   registerDcaPlan,
@@ -719,6 +720,7 @@ export async function executeBlofinOrder(signal, options = {}) {
     contractValue: isStock ? 0.01 : (instId.startsWith('BTC') ? 0.001 : 1),
     lotSize: 1,
     minSize: 1,
+    tickSize: 0,
     maxLeverage: isStock ? 20 : 50
   };
 
@@ -726,8 +728,11 @@ export async function executeBlofinOrder(signal, options = {}) {
   const orderSide = isLong ? 'buy' : 'sell';
 
   const entryPrice = Number(signal?.entry || signal?.t5?.price || 0);
-  const stopLoss = Number(signal?.quickScalpStopReference || signal?.stop || 0);
-  const takeProfit = Number(signal?.quickScalpTargetReference || signal?.tp1 || signal?.tp2 || 0);
+  const rawStopLoss = Number(signal?.quickScalpStopReference || signal?.stop || 0);
+  const rawTakeProfit = Number(signal?.quickScalpTargetReference || signal?.tp1 || signal?.tp2 || 0);
+  const tickSize = Number(inst.tickSize || 0);
+  const stopLoss = rawStopLoss > 0 ? roundPriceToTick(rawStopLoss, tickSize) : 0;
+  const takeProfit = rawTakeProfit > 0 ? roundPriceToTick(rawTakeProfit, tickSize) : 0;
 
   if (entryPrice <= 0) {
     return { ok: false, reason: 'preço de entrada inválido' };
@@ -821,6 +826,7 @@ export async function executeBlofinOrder(signal, options = {}) {
   let finalPosSide = detectedPosSide;
   let placedWithTpSl = res.ok;
   let protectionConfirmed = Boolean(res.ok && stopLoss > 0);
+  let tpslErrorReason = null;
   let linkedPosition = null;
   let orderData = Array.isArray(res.data) ? res.data[0] : res.data;
 
@@ -905,10 +911,16 @@ export async function executeBlofinOrder(signal, options = {}) {
       if (sameSide.length === 1) linkedPosition = sameSide[0];
     }
     if (!linkedPosition) {
-      const secondRead = await fetchNormalizedBlofinPositions(instId);
-      if (secondRead.ok) {
-        const sameSide = secondRead.positions.filter(p => p.side === side);
-        if (sameSide.length === 1) linkedPosition = sameSide[0];
+      for (const waitMs of [350, 750]) {
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+        const retryRead = await fetchNormalizedBlofinPositions(instId);
+        if (retryRead.ok) {
+          const sameSide = retryRead.positions.filter(p => p.side === side);
+          if (sameSide.length === 1) {
+            linkedPosition = sameSide[0];
+            break;
+          }
+        }
       }
     }
   }
@@ -945,10 +957,12 @@ export async function executeBlofinOrder(signal, options = {}) {
         protectionConfirmed = true;
         console.log(`[blofin] TP/SL anexado com sucesso via order-tpsl para ${instId} (TP: ${takeProfit}, SL: ${stopLoss})`);
       } else {
-        console.warn('[blofin] order-tpsl aviso:', extractBlofinError(tpslRes));
+        tpslErrorReason = extractBlofinError(tpslRes);
+        console.warn('[blofin] order-tpsl aviso:', tpslErrorReason);
       }
     } catch (e) {
-      console.warn('[blofin] Falha ao enviar TP/SL pós-ordem:', e?.message || e);
+      tpslErrorReason = e?.message || String(e);
+      console.warn('[blofin] Falha ao enviar TP/SL pós-ordem:', tpslErrorReason);
     }
   }
 
@@ -960,7 +974,8 @@ export async function executeBlofinOrder(signal, options = {}) {
       clientOrderId: stableRequestId('E', `${orderData?.orderId || Date.now()}:${instId}:${side}`)
     });
     const emergencyClosed = Boolean(emergencyClose.ok);
-    const reason = `BloFin aceitou a entrada, mas não confirmou o stop loss. ${emergencyClosed ? 'A posição foi encerrada por segurança.' : `Não consegui confirmar o encerramento: ${emergencyClose.reason || emergencyClose.error || 'resultado incerto'}. Confira /bpos imediatamente.`}`;
+    const detailSuffix = tpslErrorReason ? ` (API: ${tpslErrorReason})` : '';
+    const reason = `BloFin aceitou a entrada, mas não confirmou o stop loss${detailSuffix}. ${emergencyClosed ? 'A posição foi encerrada por segurança.' : `Não consegui confirmar o encerramento: ${emergencyClose.reason || emergencyClose.error || 'resultado incerto'}. Confira /bpos imediatamente.`}`;
     return {
       ok: false,
       instId,
@@ -1383,6 +1398,10 @@ export async function updateBlofinTpSl(instId, {
   side = 'LONG',
   positionId = null
 } = {}) {
+  await refreshBlofinInstruments();
+  const _instTick = Number(instrumentsCache.get(instId)?.tickSize || 0);
+  if (Number(takeProfit) > 0 && _instTick > 0) takeProfit = roundPriceToTick(takeProfit, _instTick);
+  if (Number(stopLoss) > 0 && _instTick > 0) stopLoss = roundPriceToTick(stopLoss, _instTick);
   const cfg = blofinConfig();
   if (!cfg.enabled || !cfg.hasCredentials) {
     return { ok: false, reason: 'executor BloFin desabilitado ou sem credenciais' };

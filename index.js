@@ -3881,7 +3881,7 @@ async function processConfirmedEntrySnapshots(
             notify(
               `⚠️ <b>BLOFIN ${res.mode} — FALHA NA EXECUÇÃO</b>\n` +
               `Par: <b>${res.instId}</b> · ${signal.side}\n` +
-              `Motivo: <code>${res.emergencyClosed ? 'Stop não confirmado; posição encerrada por segurança.' : (res.error || res.reason || 'Erro desconhecido')}</code>`
+              `Motivo: <code>${res.reason || res.error || (res.emergencyClosed ? 'Stop não confirmado; posição encerrada por segurança.' : 'Erro desconhecido')}</code>`
             );
           }
         }).catch(err => console.error('[blofin] Erro na execução:', err.message));
@@ -4675,7 +4675,7 @@ async function doScan({
               notify(
                 `⚠️ <b>BLOFIN ${res.mode} — FALHA NA EXECUÇÃO</b>\n` +
                 `Par: <b>${res.instId}</b> · ${signal.side}\n` +
-                `Motivo: <code>${res.emergencyClosed ? 'Stop não confirmado; posição encerrada por segurança.' : (res.error || res.reason || 'Erro desconhecido')}</code>`
+                `Motivo: <code>${res.reason || res.error || (res.emergencyClosed ? 'Stop não confirmado; posição encerrada por segurança.' : 'Erro desconhecido')}</code>`
               );
             }
           }).catch(err => console.error('[blofin] Erro na execução:', err.message));
