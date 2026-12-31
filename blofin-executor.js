@@ -1800,10 +1800,16 @@ export async function executeBlofinDcaOrder(signal, options = {}) {
   }
 
   let linkedPosition = null;
-  const afterOpen = await fetchNormalizedBlofinPositions(instId, cfg);
-  if (afterOpen.ok) {
-    const sameSide = afterOpen.positions.filter(p => p.side === side);
-    if (sameSide.length === 1) linkedPosition = sameSide[0];
+  for (const waitMs of [0, 350, 750, 1200]) {
+    if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+    const afterOpen = await fetchNormalizedBlofinPositions(instId, cfg);
+    if (afterOpen.ok) {
+      const sameSide = afterOpen.positions.filter(p => p.side === side);
+      if (sameSide.length === 1) {
+        linkedPosition = sameSide[0];
+        break;
+      }
+    }
   }
   if (linkedPosition?.avgPrice > 0) {
     lot1.avgFillPrice = linkedPosition.avgPrice;
@@ -1820,14 +1826,24 @@ export async function executeBlofinDcaOrder(signal, options = {}) {
   });
 
   let protectionConfirmed = false;
+  let dcaTpslError = null;
   if (initialTpSl.takeProfit > 0 || initialTpSl.stopLoss > 0) {
-    const tpslRes = await updateBlofinTpSl(instId, {
-      takeProfit: initialTpSl.takeProfit,
-      stopLoss: initialTpSl.stopLoss,
-      side,
-      positionId: linkedPosition?.positionId || null
-    });
-    protectionConfirmed = Boolean(tpslRes.ok && initialTpSl.stopLoss > 0);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 600));
+      const tpslRes = await updateBlofinTpSl(instId, {
+        takeProfit: initialTpSl.takeProfit,
+        stopLoss: initialTpSl.stopLoss,
+        side,
+        positionId: linkedPosition?.positionId || null
+      });
+      if (tpslRes.ok && initialTpSl.stopLoss > 0) {
+        protectionConfirmed = true;
+        dcaTpslError = null;
+        break;
+      }
+      dcaTpslError = tpslRes.error || tpslRes.reason || 'sem detalhe';
+      if (!tpslRes.noPosition && !tpslRes.retryable) break;
+    }
   }
 
   if (initialTpSl.stopLoss > 0 && !protectionConfirmed) {
@@ -1836,13 +1852,14 @@ export async function executeBlofinDcaOrder(signal, options = {}) {
       positionId: linkedPosition?.positionId || null,
       clientOrderId: stableRequestId('E', `${tradeKey}:${instId}:${side}`)
     });
+    const detail = dcaTpslError ? ` (API: ${dcaTpslError})` : '';
     return {
       ok: false,
       instId,
       mode: cfg.mode,
       dca: true,
       emergencyClosed: Boolean(emergencyClose.ok),
-      reason: 'DCA Lote 1 aberto, mas não confirmou stop loss global; encerrado por segurança.'
+      reason: `DCA Lote 1 aberto, mas não confirmou stop loss global${detail}; encerrado por segurança.`
     };
   }
 
