@@ -4018,7 +4018,7 @@ async function doScan({
         syncBlofinDcaPlans().then(dcaEvents => {
           for (const ev of dcaEvents) {
             if (ev.type === 'RECALCULATED') {
-              notify(`🔄 <b>BLOFIN DCA — TP/SL RECALCULADO</b>\nPar: <b>${escapeTelegramHtml(ev.instId)}</b>\nPreço médio: <b>${ev.avgPrice}</b>\nNovo TP: ${ev.takeProfit} · Novo SL: ${ev.stopLoss} (${ev.ok ? 'OK' : 'FALHA'})`);
+              notify(`🔄 <b>BLOFIN DCA — TP/SL RECALCULADO</b>\nPar: <b>${escapeTelegramHtml(ev.instId)}</b>\nPreço médio: <b>${ev.avgPrice}</b>\nNovo TP: ${ev.takeProfit} · Novo SL: ${ev.stopLoss} (${ev.ok ? 'OK' : `FALHA${ev.error ? `: ${escapeTelegramHtml(ev.error)}` : ''}`})`);
             }
           }
         }).catch(err => console.warn('[blofin-dca] sync aviso:', err?.message || err));

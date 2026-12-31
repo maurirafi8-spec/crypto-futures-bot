@@ -1440,12 +1440,15 @@ export async function updateBlofinTpSl(instId, {
     return { ok: false, retryable: true, reason: `não foi possível localizar TP/SL anexado ativo: ${extractBlofinError(algoRes)}` };
   }
 
+  const { multiPosition: tpslMultiPos } = await getBlofinPositionModeDetails();
   const matchesPosition = order => {
     const sameSide = String(order?.positionSide || 'net').toLowerCase() === String(positionSide).toLowerCase();
     const sameOrderSide = String(order?.side || '').toLowerCase() === closeSide;
-    const samePosition = effectivePositionId
-      ? String(order?.positionId || '') === String(effectivePositionId)
-      : !order?.positionId;
+    const samePosition = !tpslMultiPos
+      ? true
+      : effectivePositionId
+        ? String(order?.positionId || '') === String(effectivePositionId)
+        : !order?.positionId;
     return sameSide && sameOrderSide && samePosition && String(order?.state || 'live').toLowerCase() === 'live';
   };
 
@@ -1537,7 +1540,6 @@ export async function updateBlofinTpSl(instId, {
   }
 
   // Sem TP/SL pendente: cria uma proteção nova vinculada à posição exata.
-  const { multiPosition: tpslMultiPos } = await getBlofinPositionModeDetails();
   const createPayload = {
     instId,
     marginMode: pos.marginMode || cfg.marginMode,
@@ -2039,7 +2041,8 @@ export async function syncBlofinDcaPlans() {
         avgPrice,
         takeProfit: recalc.takeProfit,
         stopLoss: recalc.stopLoss,
-        ok: Boolean(tpSlRes.ok)
+        ok: Boolean(tpSlRes.ok),
+        error: tpSlRes.ok ? null : (tpSlRes.error || tpSlRes.reason || null)
       });
     }
   }
