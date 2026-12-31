@@ -5154,6 +5154,7 @@ function blofinRuntimeSummary() {
     `Limite de posicoes simultaneas BloFin: <b>${c.maxOpenPositions}</b>`,
     `Cap diario de trades (Paper/Sinais + BloFin): <b>${paperConfig().maxTradesPerDay}</b>`,
     `DCA 3 lotes (40/30/30): <b>${getDcaConfig().enabled ? 'ON' : 'OFF'}</b> (${getDcaConfig().mode.toUpperCase()})`,
+    `Fast Trader: <b>${getBlofinRuntimeSettings().fastTraderEnabled ? 'ON' : 'OFF'}</b> (+${getBlofinRuntimeSettings().fastTraderTargetNetPct.toFixed(2)}% / -${getBlofinRuntimeSettings().fastTraderStopNetPct.toFixed(2)}% · ${getBlofinRuntimeSettings().fastTraderMaxMinutes}m)`,
     `PAPER: ${p.enabled ? 'ON' : 'OFF'} | LONG ${p.longEnabled ? 'ON' : 'OFF'} | SHORT ${p.shortEnabled ? 'ON' : 'OFF'} | posicoes PAPER abertas ${p.openPositions}`, 
     '',
     '<i>Alavancagem, margem e limite afetam somente novas ordens BloFin. Posicoes abertas e configuracoes PAPER nao mudam.</i>'
@@ -5174,7 +5175,7 @@ async function handleMessage(msg) {
     await sendMessage(cfg.token, activeChatId, 'Comando restrito ao administrador. Configure TELEGRAM_CHAT_ID no Render com o ID deste chat.');
     return;
   }
-  const protectedCommands = new Set(['/mode', '/demo', '/real', '/confirmdemo', '/confirmreal', '/leverage', '/margin', '/maxpos', '/config', '/bmode', '/bcap', '/bguards', '/bdca']);
+  const protectedCommands = new Set(['/mode', '/demo', '/real', '/confirmdemo', '/confirmreal', '/leverage', '/margin', '/maxpos', '/config', '/bmode', '/bcap', '/bguards', '/bdca', '/fasttrader']);
   if (protectedCommands.has(commandToken)) {
     if (!cfg.chatId || String(msg.chat.id) !== String(cfg.chatId)) {
       await sendMessage(cfg.token, activeChatId, 'Comando restrito ao administrador. Configure TELEGRAM_CHAT_ID no Render com o ID deste chat.');
@@ -5287,6 +5288,52 @@ async function handleMessage(msg) {
       await sendMessage(cfg.token, activeChatId, `Salvo. <b>${targetGuard.label}</b>: <b>${enabled ? 'ON' : 'OFF'}</b> (persistido).${extraNote}`);
       return;
     }
+    if (commandToken === '/fasttrader') {
+      const sub = String(arg || '').trim().toLowerCase();
+      const rt = getBlofinRuntimeSettings();
+      const formatFt = c => [
+        '<b>FAST TRADER (TIRO CURTO)</b>',
+        `Status: <b>${c.fastTraderEnabled ? 'ON' : 'OFF'}</b>`,
+        `Alvo liquido: <b>+${Number(c.fastTraderTargetNetPct).toFixed(2)}% NET</b>`,
+        `Stop liquido: <b>-${Number(c.fastTraderStopNetPct).toFixed(2)}% NET</b>`,
+        `Tempo maximo: <b>${c.fastTraderMaxMinutes} min</b>`,
+        '',
+        '<i>Quando ON, substitui os parametros do ELITE QUICK SCALP (persistido no Render).</i>',
+        '<i>Comandos:</i> <code>/fasttrader on</code> · <code>/fasttrader off</code> · <code>/fasttrader set 0.90 0.65 20</code>'
+      ].join('\n');
+      if (!sub || sub === 'config') {
+        await sendMessage(cfg.token, activeChatId, formatFt(rt));
+        return;
+      }
+      if (sub === 'on' || sub === 'off') {
+        const enabled = sub === 'on';
+        const saved = updateBlofinRuntimeSettings({ fastTraderEnabled: enabled });
+        if (!saved.ok) {
+          await sendMessage(cfg.token, activeChatId, `Erro ao salvar Fast Trader: ${escapeTelegramHtml(saved.reason)}`);
+          return;
+        }
+        await sendMessage(cfg.token, activeChatId, `Salvo. <b>Fast Trader: ${enabled ? 'ON' : 'OFF'}</b> (persistido).\n\n${formatFt(saved.value)}`);
+        return;
+      }
+      if (sub === 'set') {
+        const t = Number(parts[2]);
+        const s = Number(parts[3]);
+        const m = Number(parts[4]);
+        const saved = updateBlofinRuntimeSettings({
+          fastTraderTargetNetPct: t,
+          fastTraderStopNetPct: s,
+          fastTraderMaxMinutes: m
+        });
+        if (!saved.ok) {
+          await sendMessage(cfg.token, activeChatId, `Uso: <code>/fasttrader set 0.90 0.65 20</code>\nErro: ${escapeTelegramHtml(saved.reason)}`);
+          return;
+        }
+        await sendMessage(cfg.token, activeChatId, `Parametros Fast Trader atualizados e persistidos!\n\n${formatFt(saved.value)}`);
+        return;
+      }
+      await sendMessage(cfg.token, activeChatId, 'Uso: <code>/fasttrader on</code>, <code>/fasttrader off</code>, <code>/fasttrader config</code> ou <code>/fasttrader set &lt;alvo%&gt; &lt;stop%&gt; &lt;min&gt;</code>');
+      return;
+    }
     if (commandToken === '/bdca') {
       const sub = String(arg || '').trim().toLowerCase();
       if (!sub || sub === 'config') {
@@ -5382,6 +5429,7 @@ async function handleMessage(msg) {
       '/bcap 20 - limite diario de trades (Paper/Sinais + BloFin)\n' +
       '/bguards - status e toggle de lossbrake/sideprob/perfguard\n' +
       '/bdca on|off|config - DCA escalonado 3 lotes (40/30/30)\n' +
+      '/fasttrader on|off|config - modo tiro curto (lucro rapido)\n' +
       '/paperreset CONFIRM — zerar histórico/banca virtual\n' +
       '/kill — pausar e desarmar executor Hyperliquid\n' +
       '/resume — reativar executor Hyperliquid (continua desarmado)\n' +

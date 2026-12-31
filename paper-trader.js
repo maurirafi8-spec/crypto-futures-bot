@@ -159,15 +159,26 @@ export function paperConfig() {
     quickScalpLeverage:
       intEnv('PAPER_QUICK_SCALP_LEVERAGE', 5, 1, 50),
 
-    // Alvo LÍQUIDO sobre o notional, já considerando fee + slippage. Payoff 1.46:1 (+0.95% vs -0.65%).
+    fastTraderEnabled: Boolean(runtime?.fastTraderEnabled),
+    fastTraderTargetNetPct: Number.isFinite(Number(runtime?.fastTraderTargetNetPct)) ? Number(runtime.fastTraderTargetNetPct) : 0.90,
+    fastTraderStopNetPct: Number.isFinite(Number(runtime?.fastTraderStopNetPct)) ? Number(runtime.fastTraderStopNetPct) : 0.65,
+    fastTraderMaxMinutes: Number.isInteger(Number(runtime?.fastTraderMaxMinutes)) ? Number(runtime.fastTraderMaxMinutes) : 20,
+
+    // Alvo LÍQUIDO sobre o notional, já considerando fee + slippage. Fast Trader sobrescreve quando ativo.
     quickScalpTargetNetPct:
-      numEnv('PAPER_QUICK_SCALP_TARGET_NET_PCT', 0.95, 0.01, 5),
+      runtime?.fastTraderEnabled
+        ? Number(runtime.fastTraderTargetNetPct || 0.90)
+        : numEnv('PAPER_QUICK_SCALP_TARGET_NET_PCT', 0.95, 0.01, 5),
 
     quickScalpStopNetPct:
-      numEnv('PAPER_QUICK_SCALP_STOP_NET_PCT', 0.65, 0.05, 10),
+      runtime?.fastTraderEnabled
+        ? Number(runtime.fastTraderStopNetPct || 0.65)
+        : numEnv('PAPER_QUICK_SCALP_STOP_NET_PCT', 0.65, 0.05, 10),
 
     quickScalpMaxMinutes:
-      Math.max(90, numEnv('PAPER_QUICK_SCALP_MAX_MINUTES', 90, 5, 240)),
+      runtime?.fastTraderEnabled
+        ? Number(runtime.fastTraderMaxMinutes || 20)
+        : Math.max(90, numEnv('PAPER_QUICK_SCALP_MAX_MINUTES', 90, 5, 240)),
 
     // V1.12.0 PROFIT RECOVERY: parcial em 1R e alvo final mínimo em 1.5R.
     quickScalpPartialEnabled:
@@ -3689,7 +3700,7 @@ export function maybeOpenPaperPosition(signal) {
         `<b>${signal.symbol} ${signal.side}</b>\n` +
         `⭐ Score ${position.score} · 🤖 IA ${Math.round(position.aiConfidence)}%\n` +
         `🧭 Entrada: ${position.setupEntryMode || 'PULLBACK'}\n` +
-        `🎯 Perfil: ${position.quickScalpEnabled ? 'ELITE QUICK SCALP' : position.strategyProfile}${!position.quickScalpEnabled && position.strategyProfile === 'HIGH_ACCURACY' ? ' · HIGH ACCURACY LAB' : !position.quickScalpEnabled ? ' · RUNNER' : ''}\n` +
+        `🎯 Perfil: ${position.quickScalpEnabled ? (cfg.fastTraderEnabled ? 'FAST TRADER' : 'ELITE QUICK SCALP') : position.strategyProfile}${!position.quickScalpEnabled && position.strategyProfile === 'HIGH_ACCURACY' ? ' · HIGH ACCURACY LAB' : !position.quickScalpEnabled ? ' · RUNNER' : ''}\n` +
         `💰 Entrada simulada: ${round(entryFill)}\n` +
         `${!position.quickScalpEnabled ? `🛑 Stop: ${round(position.stopCurrent)}\n` : ''}` +
         `${!position.quickScalpEnabled && position.smartStopMode ? `🧠 Smart Stop: ${position.smartStopMode}` +

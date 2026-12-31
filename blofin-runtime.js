@@ -59,7 +59,11 @@ function defaults() {
     dcaStepPct1: Math.max(0.05, Math.min(20, envNumber('BLOFIN_DCA_STEP_PCT_1', 0.6))),
     dcaStepPct2: Math.max(0.1, Math.min(30, envNumber('BLOFIN_DCA_STEP_PCT_2', 1.2))),
     dcaStepAtr1: Math.max(0.1, Math.min(10, envNumber('BLOFIN_DCA_STEP_ATR_1', 0.5))),
-    dcaStepAtr2: Math.max(0.2, Math.min(15, envNumber('BLOFIN_DCA_STEP_ATR_2', 1.0)))
+    dcaStepAtr2: Math.max(0.2, Math.min(15, envNumber('BLOFIN_DCA_STEP_ATR_2', 1.0))),
+    fastTraderEnabled: envBool('FAST_TRADER_ENABLED', false),
+    fastTraderTargetNetPct: Math.max(0.2, Math.min(5, envNumber('FAST_TRADER_TARGET_NET_PCT', 0.90))),
+    fastTraderStopNetPct: Math.max(0.2, Math.min(5, envNumber('FAST_TRADER_STOP_NET_PCT', 0.65))),
+    fastTraderMaxMinutes: Math.trunc(Math.max(5, Math.min(120, envNumber('FAST_TRADER_MAX_MINUTES', 20))))
   };
 }
 
@@ -117,7 +121,7 @@ export function normalizeBlofinRuntimePatch(patch = {}) {
     }
     value.maxTradesPerDay = n;
   }
-  for (const key of ['lossBrakeEnabled', 'sideProbationEnabled', 'performanceGuardEnabled', 'dcaEnabled']) {
+  for (const key of ['lossBrakeEnabled', 'sideProbationEnabled', 'performanceGuardEnabled', 'dcaEnabled', 'fastTraderEnabled']) {
     if (Object.hasOwn(patch, key)) {
       const b = parseBool(patch[key]);
       if (!b.ok) return { ok: false, reason: `${key} deve ser true/false ou on/off` };
@@ -159,6 +163,27 @@ export function normalizeBlofinRuntimePatch(patch = {}) {
     }
     value.dcaStepAtr2 = Number(n.toFixed(4));
   }
+  if (Object.hasOwn(patch, 'fastTraderTargetNetPct')) {
+    const n = Number(patch.fastTraderTargetNetPct);
+    if (!Number.isFinite(n) || n < 0.2 || n > 5) {
+      return { ok: false, reason: 'fastTraderTargetNetPct deve ficar entre 0.2 e 5%' };
+    }
+    value.fastTraderTargetNetPct = Number(n.toFixed(2));
+  }
+  if (Object.hasOwn(patch, 'fastTraderStopNetPct')) {
+    const n = Number(patch.fastTraderStopNetPct);
+    if (!Number.isFinite(n) || n < 0.2 || n > 5) {
+      return { ok: false, reason: 'fastTraderStopNetPct deve ficar entre 0.2 e 5%' };
+    }
+    value.fastTraderStopNetPct = Number(n.toFixed(2));
+  }
+  if (Object.hasOwn(patch, 'fastTraderMaxMinutes')) {
+    const n = Number(patch.fastTraderMaxMinutes);
+    if (!Number.isInteger(n) || n < 5 || n > 120) {
+      return { ok: false, reason: 'fastTraderMaxMinutes deve ser um inteiro entre 5 e 120' };
+    }
+    value.fastTraderMaxMinutes = n;
+  }
   if (!Object.keys(value).length) return { ok: false, reason: 'nenhuma configuração reconhecida' };
   return { ok: true, value };
 }
@@ -172,10 +197,17 @@ export function updateBlofinRuntimeSettings(patch) {
   if (!normalized.ok) return normalized;
   const next = { ...getBlofinRuntimeSettings(), ...normalized.value };
   const file = runtimePath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, file);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `sem permissao para salvar em ${file} (${err?.code || err?.message}). Use /tmp/... no Render Free ou monte um Disk em /var/data.`
+    };
+  }
   cachedPath = file;
   cachedState = next;
   return { ok: true, value: { ...next } };

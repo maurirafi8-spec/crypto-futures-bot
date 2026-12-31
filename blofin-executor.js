@@ -938,7 +938,7 @@ export async function executeBlofinOrder(signal, options = {}) {
       if (multiPosition && !tpslPositionId) {
         throw new Error('Multi-Position ativo, mas a posição recém-aberta ainda não retornou positionId; proteção não enviada.');
       }
-      if (tpslPositionId) tpslPayload.positionId = String(tpslPositionId);
+      if (multiPosition && tpslPositionId) tpslPayload.positionId = String(tpslPositionId);
       if (isNetMode) tpslPayload.reduceOnly = 'true';
       tpslPayload.clientOrderId = stableRequestId('P', `${orderData?.orderId || Date.now()}:${instId}:protect`);
       if (finalPosSide) {
@@ -1176,13 +1176,14 @@ export async function closeBlofinPosition(instId, {
 
   const pos = selected.position;
   const positionSide = pos.positionSide || (pos.side === 'LONG' ? 'long' : 'short');
+  const { multiPosition: closeMultiPos } = await getBlofinPositionModeDetails();
   const closePayload = {
     instId,
     marginMode: pos.marginMode || cfg.marginMode,
     positionSide,
     clientOrderId: clientId
   };
-  if (pos.positionId) closePayload.positionId = String(pos.positionId);
+  if (closeMultiPos && pos.positionId) closePayload.positionId = String(pos.positionId);
 
   const res = await blofinRequest('POST', '/api/v1/trade/close-position', closePayload);
   if (responseBusinessOk(res)) {
@@ -1317,6 +1318,7 @@ export async function closeBlofinPositionPartial(instId, {
   }
 
   const positionSide = pos.positionSide || (pos.side === 'LONG' ? 'long' : 'short');
+  const { multiPosition: partialMultiPos } = await getBlofinPositionModeDetails();
   const payload = {
     instId,
     marginMode: pos.marginMode || cfg.marginMode,
@@ -1326,7 +1328,7 @@ export async function closeBlofinPositionPartial(instId, {
     size: formatContractSize(contractsToClose, instrument.lotSize || 1),
     clientOrderId: clientId
   };
-  if (pos.positionId) payload.positionId = String(pos.positionId);
+  if (partialMultiPos && pos.positionId) payload.positionId = String(pos.positionId);
   if (positionSide === 'net') payload.reduceOnly = 'true';
 
   const res = await blofinRequest('POST', '/api/v1/trade/order', payload);
@@ -1535,6 +1537,7 @@ export async function updateBlofinTpSl(instId, {
   }
 
   // Sem TP/SL pendente: cria uma proteção nova vinculada à posição exata.
+  const { multiPosition: tpslMultiPos } = await getBlofinPositionModeDetails();
   const createPayload = {
     instId,
     marginMode: pos.marginMode || cfg.marginMode,
@@ -1542,7 +1545,7 @@ export async function updateBlofinTpSl(instId, {
     positionSide,
     size: '-1'
   };
-  if (effectivePositionId) createPayload.positionId = String(effectivePositionId);
+  if (tpslMultiPos && effectivePositionId) createPayload.positionId = String(effectivePositionId);
   if (positionSide === 'net') createPayload.reduceOnly = 'true';
   if (takeProfit > 0) {
     createPayload.tpTriggerPrice = String(takeProfit);
