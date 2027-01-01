@@ -46,6 +46,10 @@ import {
   executeBlofinDcaOrder,
   syncBlofinDcaPlans,
   canChangeBlofinMarginMode,
+  startBlofinGrid,
+  stopBlofinGrid,
+  stopAllBlofinGrids,
+  syncBlofinGrids,
   closeBlofinPosition,
   closeBlofinPositionPartial,
   updateBlofinTpSl,
@@ -55,6 +59,7 @@ import {
 } from './blofin-executor.js';
 import { getBlofinRuntimeSettings, updateBlofinRuntimeSettings } from './blofin-runtime.js';
 import { getDcaConfig, formatDcaConfigText } from './blofin-dca.js';
+import { getGridSettings, setGridEnabled, formatGridStatusText } from './blofin-grid.js';
 import {
   paperConfig,
   paperEligibilityPreview,
@@ -4014,6 +4019,17 @@ async function doScan({
 
     // SINCRONIZAÇÃO PAPER → BLOFIN. Parciais são processadas antes dos fechamentos finais.
     if (blofinConfig().hasCredentials && blofinConfig().enabled) {
+      if (getGridSettings().enabled) {
+        syncBlofinGrids().then(gridEvents => {
+          for (const ev of gridEvents) {
+            if (ev.type === 'STOP_GLOBAL') {
+              notify(`🛑 <b>GRID STOP GLOBAL - ${escapeTelegramHtml(ev.instId)}</b>\nPreco: ${ev.price} (fora de ${ev.stopLow}-${ev.stopHigh})\nOrdens canceladas: ${ev.cancelled}. Confira /bpos.`);
+            } else if (ev.type === 'CYCLE') {
+              notify(`🔁 <b>GRID CICLO - ${escapeTelegramHtml(ev.instId)}</b>\nExecutou ${ev.filledSide.toUpperCase()}@${ev.filledPrice} -> repos ${ev.nextSide.toUpperCase()}@${ev.nextPrice} (ciclos: ${ev.completedCycles})`);
+            }
+          }
+        }).catch(err => console.warn('[blofin-grid] sync aviso:', err?.message || err));
+      }
       if (getDcaConfig().enabled) {
         syncBlofinDcaPlans().then(dcaEvents => {
           for (const ev of dcaEvents) {
@@ -5175,7 +5191,7 @@ async function handleMessage(msg) {
     await sendMessage(cfg.token, activeChatId, 'Comando restrito ao administrador. Configure TELEGRAM_CHAT_ID no Render com o ID deste chat.');
     return;
   }
-  const protectedCommands = new Set(['/mode', '/demo', '/real', '/confirmdemo', '/confirmreal', '/leverage', '/margin', '/maxpos', '/config', '/bmode', '/bcap', '/bguards', '/bdca', '/fasttrader']);
+  const protectedCommands = new Set(['/mode', '/demo', '/real', '/confirmdemo', '/confirmreal', '/leverage', '/margin', '/maxpos', '/config', '/bmode', '/bcap', '/bguards', '/bdca', '/fasttrader', '/grid']);
   if (protectedCommands.has(commandToken)) {
     if (!cfg.chatId || String(msg.chat.id) !== String(cfg.chatId)) {
       await sendMessage(cfg.token, activeChatId, 'Comando restrito ao administrador. Configure TELEGRAM_CHAT_ID no Render com o ID deste chat.');
@@ -5286,6 +5302,64 @@ async function handleMessage(msg) {
         ? '\n<i>Aviso: Side Probation so atua quando Performance Guard tambem estiver ON.</i>'
         : '';
       await sendMessage(cfg.token, activeChatId, `Salvo. <b>${targetGuard.label}</b>: <b>${enabled ? 'ON' : 'OFF'}</b> (persistido).${extraNote}`);
+      return;
+    }
+    if (commandToken === '/grid') {
+      const sub = String(arg || '').trim().toUpperCase();
+      if (!sub || sub === 'STATUS' || sub === 'CONFIG') {
+        await sendMessage(cfg.token, activeChatId, formatGridStatusText());
+        return;
+      }
+      if (sub === 'ON' || sub === 'OFF') {
+        const saved = setGridEnabled(sub === 'ON');
+        if (!saved.ok) {
+          await sendMessage(cfg.token, activeChatId, `Erro ao salvar grid: ${escapeTelegramHtml(saved.reason)}`);
+          return;
+        }
+        await sendMessage(cfg.token, activeChatId, `Salvo. Sync do Futures Grid: <b>${sub}</b>.\n\n${formatGridStatusText()}`);
+        return;
+      }
+      if (sub === 'STOPALL') {
+        const results = await stopAllBlofinGrids('telegram_stopall');
+        const totalCancelled = results.reduce((sum, r) => sum + (r.cancelled || 0), 0);
+        await sendMessage(cfg.token, activeChatId, `Grid parado em <b>${results.length}</b> par(es). Ordens limite canceladas: <b>${totalCancelled}</b>.\n<i>Posicoes abertas nao foram fechadas automaticamente; confira /bpos.</i>`);
+        return;
+      }
+      if (sub === 'STOP') {
+        const sym = parts[2];
+        if (!sym) {
+          await sendMessage(cfg.token, activeChatId, 'Uso: <code>/grid stop SUI</code>');
+          return;
+        }
+        const stopped = await stopBlofinGrid(sym, 'telegram_stop');
+        if (!stopped.ok) {
+          await sendMessage(cfg.token, activeChatId, `Nao foi possivel parar: ${escapeTelegramHtml(stopped.reason)}`);
+          return;
+        }
+        await sendMessage(cfg.token, activeChatId, `Grid <b>${escapeTelegramHtml(stopped.instId)}</b> parado. Ordens canceladas: <b>${stopped.cancelled}</b>.\n<i>Se houver posicao aberta, confira /bpos ou feche com /bclose ${escapeTelegramHtml(stopped.instId)}.</i>`);
+        return;
+      }
+      const overrides = {};
+      if (parts[2] != null && Number.isFinite(Number(parts[2]))) overrides.marginUsdt = Number(parts[2]);
+      if (parts[3] != null && Number.isFinite(Number(parts[3]))) overrides.leverage = Number(parts[3]);
+      if (parts[4] != null && Number.isFinite(Number(parts[4]))) overrides.levels = Number(parts[4]);
+      if (parts[5] != null && Number.isFinite(Number(parts[5]))) overrides.rangePct = Number(parts[5]);
+      await sendMessage(cfg.token, activeChatId, `Montando Futures Grid em <b>${escapeTelegramHtml(sub)}</b>...`);
+      const started = await startBlofinGrid(sub, overrides);
+      if (!started.ok) {
+        await sendMessage(cfg.token, activeChatId, `BLOQUEADO: ${escapeTelegramHtml(started.reason)}`);
+        return;
+      }
+      const p = started.plan;
+      await sendMessage(cfg.token, activeChatId, [
+        `<b>FUTURES GRID ATIVADO (${started.mode})</b>`,
+        `Par: <b>${escapeTelegramHtml(p.instId)}</b> · <b>${p.leverage}x isolated</b>`,
+        `Faixa: <code>${p.lowerPrice} - ${p.upperPrice}</code> (+/-${p.rangePct}%, passo ~${p.stepPct}%)`,
+        `Stop global fora da faixa: <code>${p.stopLow}</code> / <code>${p.stopHigh}</code>`,
+        `Ordens enviadas: <b>${started.placedCount}/${started.totalOrders}</b>`,
+        started.errors?.length ? `<i>Avisos: ${escapeTelegramHtml(started.errors.slice(0, 2).join(' | '))}</i>` : '',
+        '<i>Use /grid para listar todos os pares ativos ou /grid stop ' + escapeTelegramHtml(sub) + ' para parar.</i>'
+      ].filter(Boolean).join('\n'));
       return;
     }
     if (commandToken === '/fasttrader') {
@@ -5430,6 +5504,7 @@ async function handleMessage(msg) {
       '/bguards - status e toggle de lossbrake/sideprob/perfguard\n' +
       '/bdca on|off|config - DCA escalonado 3 lotes (40/30/30)\n' +
       '/fasttrader on|off|config - modo tiro curto (lucro rapido)\n' +
+      '/grid SUI [margem] [alav] [niveis] [faixa%] - Futures Grid multi-par\n' +
       '/paperreset CONFIRM — zerar histórico/banca virtual\n' +
       '/kill — pausar e desarmar executor Hyperliquid\n' +
       '/resume — reativar executor Hyperliquid (continua desarmado)\n' +

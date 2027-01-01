@@ -16,6 +16,17 @@ import {
   listActiveDcaPlans,
   updateDcaPlan
 } from './blofin-dca.js';
+import {
+  getGridSettings,
+  setGridEnabled,
+  getGridByInstId,
+  listActiveGrids,
+  upsertGrid,
+  markGridStopped,
+  buildGridPlan,
+  stableGridClientOrderId,
+  formatGridContractSize
+} from './blofin-grid.js';
 
 export const BLOFIN_EXECUTOR_VERSION = 'V1.5 Partial-Sync + Idempotent + Hedge-Safe';
 
@@ -2045,6 +2056,269 @@ export async function syncBlofinDcaPlans() {
         error: tpSlRes.ok ? null : (tpSlRes.error || tpSlRes.reason || null)
       });
     }
+  }
+  return events;
+}
+
+
+async function fetchBlofinTickerPrice(instId, cfg) {
+  try {
+    const endpoint = `${cfg.apiUrl.replace(/\/$/, '')}/api/v1/market/tickers?instId=${encodeURIComponent(instId)}`;
+    const res = await fetch(endpoint);
+    const json = await res.json();
+    const item = Array.isArray(json?.data) ? json.data.find(t => t.instId === instId) || json.data[0] : json?.data;
+    const price = Number(item?.last || item?.markPrice || 0);
+    return Number.isFinite(price) && price > 0 ? price : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function startBlofinGrid(symbol, overrides = {}) {
+  const cfg = blofinConfig();
+  if (!cfg.enabled || !cfg.hasCredentials) {
+    return { ok: false, reason: 'executor BloFin desabilitado ou sem credenciais' };
+  }
+  const instId = formatBlofinInstId(symbol);
+  const existing = getGridByInstId(instId);
+  if (existing?.active) {
+    return { ok: false, instId, reason: `Já existe um grid ativo em ${instId}. Use /grid stop ${instId.replace('-USDT', '')} antes de reiniciar.` };
+  }
+
+  await refreshBlofinInstruments();
+  if (instrumentsCache.size > 0 && !instrumentsCache.has(instId)) {
+    return {
+      ok: false,
+      instId,
+      reason: cfg.isDemo
+        ? `Par ${instId} não está disponível na BloFin DEMO.`
+        : `Par ${instId} não encontrado nos perpétuos da BloFin.`
+    };
+  }
+  const inst = instrumentsCache.get(instId) || { contractValue: 1, lotSize: 1, minSize: 1, tickSize: 0.0001, maxLeverage: 20 };
+
+  const currentPrice = await fetchBlofinTickerPrice(instId, cfg);
+  if (!(currentPrice > 0)) {
+    return { ok: false, instId, reason: `Não foi possível obter o preço atual de ${instId} na BloFin.` };
+  }
+
+  const accountBalance = await getBlofinFuturesBalance(cfg);
+  if (!accountBalance.ok || !Number.isFinite(accountBalance.availableUsdt)) {
+    return { ok: false, instId, reason: `Saldo disponível não confirmado: ${accountBalance.message || 'indisponível'}` };
+  }
+
+  const settings = getGridSettings();
+  const d = settings.defaults;
+  const marginUsdt = overrides.marginUsdt ?? d.marginUsdt;
+  const leverage = Math.min(inst.maxLeverage || 20, overrides.leverage ?? d.leverage);
+  const levels = overrides.levels ?? d.levels;
+  const rangePct = overrides.rangePct ?? d.rangePct;
+  const stopBufferPct = overrides.stopBufferPct ?? d.stopBufferPct;
+
+  const built = buildGridPlan({
+    instId,
+    currentPrice,
+    marginUsdt,
+    leverage,
+    levels,
+    rangePct,
+    stopBufferPct,
+    instrument: inst,
+    availableUsdt: accountBalance.availableUsdt
+  });
+  if (!built.ok) return { ok: false, instId, reason: built.reason };
+
+  const { positionMode } = await getBlofinPositionModeDetails();
+  if (!['net_mode', 'long_short_mode'].includes(positionMode)) {
+    return { ok: false, instId, reason: 'Não foi possível confirmar o modo de posição da BloFin.' };
+  }
+  const isNetMode = positionMode === 'net_mode';
+  const gridMarginMode = 'isolated';
+
+  try {
+    await blofinRequest('POST', '/api/v1/account/set-leverage', {
+      instId,
+      leverage: String(leverage),
+      marginMode: gridMarginMode,
+      positionSide: isNetMode ? 'net' : 'long'
+    });
+    if (!isNetMode) {
+      await blofinRequest('POST', '/api/v1/account/set-leverage', {
+        instId,
+        leverage: String(leverage),
+        marginMode: gridMarginMode,
+        positionSide: 'short'
+      });
+    }
+  } catch {}
+
+  const plan = { ...built.plan, marginMode: gridMarginMode, positionMode, mode: cfg.mode };
+  let placedCount = 0;
+  const errors = [];
+
+  for (const ord of plan.orders) {
+    const positionSide = isNetMode ? 'net' : (ord.side === 'buy' ? 'long' : 'short');
+    const payload = {
+      instId,
+      marginMode: gridMarginMode,
+      side: ord.side,
+      orderType: 'limit',
+      price: String(ord.price),
+      size: ord.formattedSize,
+      positionSide,
+      clientOrderId: ord.clientOrderId
+    };
+    const res = await blofinRequest('POST', '/api/v1/trade/order', payload);
+    if (responseBusinessOk(res)) {
+      const item = responseItem(res);
+      ord.orderId = item?.orderId || null;
+      ord.status = 'PLACED';
+      placedCount++;
+    } else {
+      ord.status = 'FAILED';
+      errors.push(`${ord.side}@${ord.price}: ${extractBlofinError(res)}`);
+    }
+  }
+
+  if (placedCount === 0) {
+    return { ok: false, instId, reason: `Nenhuma ordem do grid foi aceita pela BloFin. ${errors[0] || ''}` };
+  }
+
+  upsertGrid(plan);
+  setGridEnabled(true);
+
+  return {
+    ok: true,
+    instId,
+    mode: cfg.mode,
+    placedCount,
+    totalOrders: plan.orders.length,
+    errors,
+    plan
+  };
+}
+
+export async function stopBlofinGrid(symbol, reason = 'manual') {
+  const instId = formatBlofinInstId(symbol);
+  const grid = getGridByInstId(instId);
+  if (!grid || !grid.active) {
+    return { ok: false, instId, reason: `Nenhum grid ativo encontrado para ${instId}.` };
+  }
+
+  let cancelled = 0;
+  const cancelErrors = [];
+  for (const ord of grid.orders || []) {
+    if (ord.status !== 'PLACED') continue;
+    const cancelPayload = { instId };
+    if (ord.orderId) cancelPayload.orderId = String(ord.orderId);
+    else if (ord.clientOrderId) cancelPayload.clientOrderId = String(ord.clientOrderId);
+    const res = await blofinRequest('POST', '/api/v1/trade/cancel-order', cancelPayload);
+    if (responseBusinessOk(res)) {
+      ord.status = 'CANCELLED';
+      cancelled++;
+    } else {
+      cancelErrors.push(extractBlofinError(res));
+    }
+  }
+
+  markGridStopped(instId, reason);
+  return { ok: true, instId, cancelled, cancelErrors };
+}
+
+export async function stopAllBlofinGrids(reason = 'stopall') {
+  const active = listActiveGrids();
+  const results = [];
+  for (const g of active) {
+    results.push(await stopBlofinGrid(g.instId, reason));
+  }
+  return results;
+}
+
+export async function syncBlofinGrids() {
+  const st = getGridSettings();
+  if (!st.enabled) return [];
+  const active = listActiveGrids();
+  if (!active.length) return [];
+  const cfg = blofinConfig();
+  if (!cfg.enabled || !cfg.hasCredentials) return [];
+
+  const events = [];
+  for (const grid of active) {
+    const price = await fetchBlofinTickerPrice(grid.instId, cfg);
+    if (price > 0 && (price <= grid.stopLow || price >= grid.stopHigh)) {
+      const stopped = await stopBlofinGrid(grid.instId, `stop_global_${price}`);
+      events.push({
+        type: 'STOP_GLOBAL',
+        instId: grid.instId,
+        price,
+        stopLow: grid.stopLow,
+        stopHigh: grid.stopHigh,
+        cancelled: stopped.cancelled || 0
+      });
+      continue;
+    }
+
+    const isNetMode = grid.positionMode === 'net_mode';
+    let modified = false;
+
+    for (const ord of grid.orders || []) {
+      if (ord.status !== 'PLACED') continue;
+      const found = await findOrderByClientId(grid.instId, ord.clientOrderId);
+      if (!found.ok || !found.summary) continue;
+      if (found.summary.filledContracts > 0) {
+        ord.status = 'FILLED';
+        modified = true;
+
+        const targetIndex = ord.side === 'buy' ? ord.levelIndex + 1 : ord.levelIndex - 1;
+        const targetLevel = (grid.gridLevels || []).find(l => l.index === targetIndex);
+        if (targetLevel) {
+          const nextSide = ord.side === 'buy' ? 'sell' : 'buy';
+          const nextCycle = (ord.cycle || 0) + 1;
+          const nextClientId = stableGridClientOrderId(grid.instId, grid.gridId, targetLevel.index, nextSide, nextCycle);
+          const alreadyExists = (grid.orders || []).some(o => o.clientOrderId === nextClientId);
+          if (!alreadyExists) {
+            const payload = {
+              instId: grid.instId,
+              marginMode: grid.marginMode || 'isolated',
+              side: nextSide,
+              orderType: 'limit',
+              price: String(targetLevel.price),
+              size: formatGridContractSize(ord.contracts, grid.lotSize || 1),
+              positionSide: isNetMode ? 'net' : (nextSide === 'buy' ? 'long' : 'short'),
+              clientOrderId: nextClientId
+            };
+            const placed = await blofinRequest('POST', '/api/v1/trade/order', payload);
+            const item = responseItem(placed);
+            grid.orders.push({
+              levelIndex: targetLevel.index,
+              price: targetLevel.price,
+              side: nextSide,
+              contracts: ord.contracts,
+              formattedSize: ord.formattedSize,
+              cycle: nextCycle,
+              clientOrderId: nextClientId,
+              orderId: item?.orderId || null,
+              status: responseBusinessOk(placed) ? 'PLACED' : 'FAILED'
+            });
+            if (nextSide === 'buy') grid.completedCycles = (grid.completedCycles || 0) + 1;
+            events.push({
+              type: 'CYCLE',
+              instId: grid.instId,
+              filledSide: ord.side,
+              filledPrice: ord.price,
+              nextSide,
+              nextPrice: targetLevel.price,
+              completedCycles: grid.completedCycles || 0
+            });
+          }
+        }
+      } else if (found.summary.rejected) {
+        ord.status = 'CANCELLED';
+        modified = true;
+      }
+    }
+
+    if (modified) upsertGrid(grid);
   }
   return events;
 }
